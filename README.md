@@ -48,3 +48,7 @@ from this repository with auto-deploy on push to `main`. It:
 
 Set `PREFECT_API_URL` in Dokploy's environment UI if the default public URL is
 not reachable from the server. No ports need to be exposed.
+
+The Dokploy service is linked to this repository with auto-deploy enabled on
+pushes to `main`; each deployment rebuilds the image, re-registers the
+deployments and restarts the worker.
