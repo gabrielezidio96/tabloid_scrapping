@@ -12,8 +12,9 @@ local checkout of the code.
 
 ## Layout
 
-- `flows/tenda.py` — `tenda-crawl` flow; runs `scrapy crawl tenda` and writes a
-  JSON Lines feed to `$TABLOID_DATA_DIR/tenda/<flow-run-id>.jsonl`.
+- `flows/tenda.py` — `tenda-crawl` flow; runs `scrapy crawl tenda`, writes a
+  JSON Lines feed to `$TABLOID_DATA_DIR/tenda/<flow-run-id>.jsonl`, uploads it
+  to S3, and publishes a summary artifact plus a preview table artifact.
 - `prefect.yaml` — deployment `tenda-daily`, scheduled `0 7 * * *` in
   `America/Sao_Paulo`, on the existing `local-pool` process work pool.
 - `src/tabloid_scraping/` — minimal Scrapy package (spider, items, settings).
@@ -26,6 +27,9 @@ pip install -r requirements.txt
 export TABLOID_DATA_DIR=./data
 python -c "from flows.tenda import tenda_crawl; print(tenda_crawl())"
 ```
+
+The flow uploads to S3, so local runs need the `tabloid-s3-bucket` block (or a
+`TABLOID_S3_BLOCK` override) to be reachable from the local Prefect API.
 
 ## One-time setup: GitHub credentials block
 
@@ -42,6 +46,36 @@ Open the URL printed by the last command, name the block
 `tabloid-github-credentials`, and paste a token with read access to this
 private repository. This is done in the Prefect UI; the token is never stored
 in this repo.
+
+## One-time setup: S3 bucket block
+
+The flow uploads each feed to S3 through a Prefect `S3Bucket` block. Register
+the AWS blocks and create the bucket block once:
+
+```bash
+prefect block register -m prefect_aws
+prefect block create aws-credentials
+prefect block create s3-bucket
+```
+
+Create the credentials block with access to the target bucket, then create an
+`S3Bucket` block named `tabloid-s3-bucket` that references it. The block name
+and key prefix can be overridden with `TABLOID_S3_BLOCK` and
+`TABLOID_S3_PREFIX` (default prefix: `tenda`). The uploaded key is
+`<prefix>/<flow-run-id>.jsonl`.
+
+## Artifacts
+
+Each run publishes two artifacts to the Prefect UI:
+
+- `tenda-extraction-summary` — markdown summary with item count, local path,
+  and the `s3://` URI of the uploaded feed.
+- `tenda-extraction-preview` — table with the first 20 extracted items
+  (dates, store, city, state, page count).
+
+The full JSON Lines feed stays in S3 rather than in a Prefect artifact, since
+artifacts are stored in the Prefect database and are meant for small previews
+and metadata.
 
 ## Pull steps
 
