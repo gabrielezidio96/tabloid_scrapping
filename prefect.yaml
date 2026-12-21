@@ -1,0 +1,30 @@
+name: tabloid_scrapping
+prefect-version: ">=3.0.0"
+
+# The existing homelab-prefect-boyuea worker is a process worker using the
+# stock prefecthq/prefect image. These pull steps make the flow code and its
+# dependencies available to whichever worker picks up a run from local-pool.
+pull:
+  - prefect.deployments.steps.git_clone:
+      id: clone-source
+      repository: https://github.com/gabrielezidio96/tabloid_scrapping.git
+      branch: main
+  - prefect.deployments.steps.set_working_directory:
+      directory: "{{ clone-source.directory }}"
+  - prefect.deployments.steps.utility.pip_install_requirements:
+      requirements_file: requirements.txt
+      stream_output: false
+
+deployments:
+  - name: tenda-daily
+    entrypoint: flows/tenda.py:tenda_crawl
+    work_pool:
+      name: local-pool
+    schedules:
+      - cron: "0 7 * * *"
+        timezone: "America/Sao_Paulo"
+        active: true
+    tags:
+      - tabloid
+      - scrapy
+      - tenda
