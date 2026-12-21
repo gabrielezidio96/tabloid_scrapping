@@ -50,30 +50,36 @@ in this repo.
 `pip_install_requirements`. The worker must have the `git` CLI installed; the
 old urllib-based archive pull only existed for the stock image that lacked git.
 
+## Deployment registration (GitHub Actions)
+
+`.github/workflows/deploy.yml` runs `prefect deploy --all --no-prompt` on pushes
+to `main` that touch `prefect.yaml`, `flows/`, `src/`, `requirements.txt` or the
+workflow itself. It can also be triggered manually with `workflow_dispatch`.
+
+Add these GitHub Actions secrets to the repository:
+
+- `PREFECT_API_URL` — the homelab Prefect API, e.g.
+  `http://homelab-prefect-0b3365-100-79-8-86.sslip.io/api`.
+- `PREFECT_API_KEY` — only if the server requires authentication.
+
 ## Dokploy (`homelab-prefect-boyuea`)
 
-The Prefect server, deployment registration and worker run as processes in this
-same app. No image is built from this repository and no ports are exposed by
-the worker.
+The Prefect server and a worker run as processes in this app. The worker needs
+no checkout of this repository and no Compose file: flow code is pulled from
+GitHub when a run starts.
 
 1. Add `PREFECT_API_URL` and `TABLOID_DATA_DIR` in Dokploy. Bind-mount a host
    path at `TABLOID_DATA_DIR` if feeds must survive container recreation.
-2. Install the project dependencies in the app's build step with
-   `pip install -r requirements.txt`, and make sure the `git` CLI is available
-   (`git_clone` needs it).
-3. Run the standard CLI commands from the app's start command, after the server
-   is up — for example:
+2. Install `prefect[github]` and the `git` CLI in the app runtime (for example
+   with `pip install -r requirements.txt` in the build step); the `git_clone`
+   pull step needs both.
+3. Run `prefect worker start --pool local-pool` alongside the existing Prefect
+   server process, for example:
 
    ```bash
-   until curl -fsS http://127.0.0.1:4200/health >/dev/null; do sleep 1; done
-   cd /path/to/this/checkout
-   prefect deploy --all --no-prompt && prefect worker start --pool local-pool
+   prefect worker start --pool local-pool &
+   exec prefect server start ...
    ```
-
-   Add `&` to the deploy/worker line if Dokploy expects the existing Prefect
-   server command to remain the foreground process. Only `prefect deploy --all`
-   needs `prefect.yaml` locally; the worker fetches flow code from GitHub when
-   a run starts.
 
 The worker can later be moved to a different server without changing the
 project: it only needs Python, `prefect[github]`, `git`, `PREFECT_API_URL` and
