@@ -1,2 +1,2 @@
-prefect==3.9.8
+prefect[github]==3.9.8
 Scrapy>=2.11,<3
