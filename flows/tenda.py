@@ -34,8 +34,16 @@ def tenda_crawl() -> dict[str, object]:
         "-O",
         str(output_path),
     ]
+    # The Scrapy package uses a src/ layout and is not pip-installed in the
+    # worker, so expose it to the subprocess explicitly.
+    environment = os.environ.copy()
+    source_directory = str(PROJECT_ROOT / "src")
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [source_directory, environment.get("PYTHONPATH", "")]
+    ).rstrip(os.pathsep)
+
     logger.info("Running: %s", " ".join(command))
-    result = subprocess.run(command, cwd=PROJECT_ROOT, check=False)
+    result = subprocess.run(command, cwd=PROJECT_ROOT, env=environment, check=False)
     if result.returncode != 0:
         raise RuntimeError(f"The tenda spider exited with code {result.returncode}.")
 
