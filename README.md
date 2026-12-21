@@ -18,15 +18,17 @@ local checkout of the code.
 - `prefect.yaml` — deployment `tenda-daily`, scheduled `0 7 * * *` in
   `America/Sao_Paulo`, on the existing `local-pool` process work pool.
 - `src/tabloid_scraping/` — minimal Scrapy package (spider, items, settings).
+- `pyproject.toml` / `uv.lock` — uv-managed dependencies.
 
 ## Local validation
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+uv sync
 export TABLOID_DATA_DIR=./data
-python -c "from flows.tenda import tenda_crawl; print(tenda_crawl())"
+uv run python -c "from flows.tenda import tenda_crawl; print(tenda_crawl())"
 ```
+
+`uv sync` creates `.venv` and installs the pinned dependencies from `uv.lock`.
 
 The flow uploads to S3, so local runs need the `tabloid-s3-bucket` block (or a
 `TABLOID_S3_BLOCK` override) to be reachable from the local Prefect API.
@@ -37,9 +39,9 @@ The deployment's pull step references a `GitHubCredentials` block. Create it
 once on the Prefect server before running `prefect deploy --all`:
 
 ```bash
-pip install -r requirements.txt
-prefect block register -m prefect_github
-prefect block create github-credentials
+uv sync
+uv run prefect block register -m prefect_github
+uv run prefect block create github-credentials
 ```
 
 Open the URL printed by the last command, name the block
@@ -53,9 +55,9 @@ The flow uploads each feed to S3 through a Prefect `S3Bucket` block. Register
 the AWS blocks and create the bucket block once:
 
 ```bash
-prefect block register -m prefect_aws
-prefect block create aws-credentials
-prefect block create s3-bucket
+uv run prefect block register -m prefect_aws
+uv run prefect block create aws-credentials
+uv run prefect block create s3-bucket
 ```
 
 Create the credentials block with access to the target bucket, then create an
@@ -80,15 +82,19 @@ and metadata.
 ## Pull steps
 
 `prefect.yaml` uses `prefect.deployments.steps.git_clone` with the
-`tabloid-github-credentials` block, followed by `set_working_directory` and
-`pip_install_requirements`. The worker must have the `git` CLI installed; the
-old urllib-based archive pull only existed for the stock image that lacked git.
+`tabloid-github-credentials` block, followed by `set_working_directory`.
+Dependencies are declared in `pyproject.toml` and pinned in `uv.lock`; Prefect's
+process worker launches the entrypoint with `uv run` when
+`PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true` is set in the worker
+environment. The worker must have the `git` CLI and `uv` installed; the old
+urllib-based archive pull only existed for the stock image that lacked git.
 
 ## Deployment registration (GitHub Actions)
 
-`.github/workflows/deploy.yml` runs `prefect deploy --all --no-prompt` on pushes
-to `main` that touch `prefect.yaml`, `flows/`, `src/`, `requirements.txt` or the
-workflow itself. It can also be triggered manually with `workflow_dispatch`.
+`.github/workflows/deploy.yml` runs `uv sync --locked` followed by
+`uv run prefect deploy --all --no-prompt` on pushes to `main` that touch
+`prefect.yaml`, `flows/`, `src/`, `pyproject.toml`, `uv.lock` or the workflow
+itself. It can also be triggered manually with `workflow_dispatch`.
 
 Add these GitHub Actions secrets to the repository:
 
@@ -102,11 +108,13 @@ The Prefect server and a worker run as processes in this app. The worker needs
 no checkout of this repository and no Compose file: flow code is pulled from
 GitHub when a run starts.
 
-1. Add `PREFECT_API_URL` and `TABLOID_DATA_DIR` in Dokploy. Bind-mount a host
+1. Add `PREFECT_API_URL`, `TABLOID_DATA_DIR`, and
+   `PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true` in Dokploy. Bind-mount a host
    path at `TABLOID_DATA_DIR` if feeds must survive container recreation.
-2. Install `prefect[github]` and the `git` CLI in the app runtime (for example
-   with `pip install -r requirements.txt` in the build step); the `git_clone`
-   pull step needs both.
+2. Install `uv`, the `git` CLI, and `prefect[github]` in the app runtime (for
+   example with `uv tool install 'prefect[github]==3.9.8'`); the `git_clone`
+   pull step needs `git`, and flow runs need `uv` on `PATH` to install
+   dependencies from `uv.lock`.
 3. Run `prefect worker start --pool local-pool` alongside the existing Prefect
    server process, for example:
 
@@ -116,5 +124,6 @@ GitHub when a run starts.
    ```
 
 The worker can later be moved to a different server without changing the
-project: it only needs Python, `prefect[github]`, `git`, `PREFECT_API_URL` and
-the credentials block on the server.
+project: it only needs Python, `uv`, `prefect[github]`, `git`,
+`PREFECT_API_URL`, `PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true`, and the
+credentials block on the server.

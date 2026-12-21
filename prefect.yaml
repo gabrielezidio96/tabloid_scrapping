@@ -2,8 +2,10 @@ name: tabloid_scrapping
 prefect-version: ">=3.0.0"
 
 # Flow code is pulled from this (private) GitHub repository at run time with
-# prefect-github. The worker needs the git CLI and a GitHubCredentials block;
-# no custom image containing the code is required.
+# prefect-github. The worker needs the git CLI, uv on PATH, and a
+# GitHubCredentials block; Prefect runs the entrypoint with `uv run` when
+# PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES is enabled, installing dependencies
+# from pyproject.toml and uv.lock.
 pull:
   - prefect.deployments.steps.git_clone:
       id: fetch-source
@@ -12,9 +14,6 @@ pull:
       credentials: "{{ prefect.blocks.github-credentials.tabloid-github-credentials }}"
   - prefect.deployments.steps.set_working_directory:
       directory: "{{ fetch-source.directory }}"
-  - prefect.deployments.steps.utility.pip_install_requirements:
-      requirements_file: requirements.txt
-      stream_output: false
 
 deployments:
   - name: tenda-daily

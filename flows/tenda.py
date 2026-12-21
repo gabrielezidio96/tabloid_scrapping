@@ -80,8 +80,8 @@ def tenda_crawl() -> dict[str, object]:
         "-O",
         str(output_path),
     ]
-    # The Scrapy package uses a src/ layout and is not pip-installed in the
-    # worker, so expose it to the subprocess explicitly.
+    # The Scrapy package uses a src/ layout and is not installed as a package,
+    # so expose it to the subprocess explicitly.
     environment = os.environ.copy()
     source_directory = str(PROJECT_ROOT / "src")
     environment["PYTHONPATH"] = os.pathsep.join(
