@@ -1,16 +1,16 @@
 name: tabloid_scrapping
 prefect-version: ">=3.0.0"
 
-# The existing homelab-prefect-boyuea worker is a process worker using the
-# stock prefecthq/prefect image. These pull steps make the flow code and its
-# dependencies available to whichever worker picks up a run from local-pool.
+# The homelab worker is a process worker running the stock prefecthq/prefect
+# image, which has no git binary. These pull steps fetch the source archive
+# with Python's stdlib and install dependencies, so whichever worker polls
+# local-pool can execute the flow.
 pull:
-  - prefect.deployments.steps.git_clone:
-      id: clone-source
-      repository: https://github.com/gabrielezidio96/tabloid_scrapping.git
-      branch: main
+  - prefect.deployments.steps.utility.run_shell_script:
+      id: fetch-source
+      script: python3 -c "import io,urllib.request,zipfile; data=urllib.request.urlopen('https://github.com/gabrielezidio96/tabloid_scrapping/archive/refs/heads/main.zip',timeout=60).read(); zipfile.ZipFile(io.BytesIO(data)).extractall('source')"
   - prefect.deployments.steps.set_working_directory:
-      directory: "{{ clone-source.directory }}"
+      directory: source/tabloid_scrapping-main
   - prefect.deployments.steps.utility.pip_install_requirements:
       requirements_file: requirements.txt
       stream_output: false
