@@ -1,13 +1,20 @@
 import scrapy
 from itemloaders.processors import TakeFirst
 
+PAGE_KIND_IMAGE = "image"
+PAGE_KIND_PDF = "pdf"
 
-class TabloidImageItem(scrapy.Item):
+
+class TabloidItem(scrapy.Item):
+    """A flyer, whose pages are ordered images and/or PDFs.
+
+    ``pages`` is a list of ``{"order": int, "kind": "image" | "pdf", "url": str}``.
+    """
+
     start_date = scrapy.Field(output_processor=TakeFirst())
     end_date = scrapy.Field(output_processor=TakeFirst())
     title = scrapy.Field(output_processor=TakeFirst())
-    image_urls = scrapy.Field()
-    pdf_url = scrapy.Field(output_processor=TakeFirst())
+    pages = scrapy.Field()
     store = scrapy.Field(output_processor=TakeFirst())
 
 

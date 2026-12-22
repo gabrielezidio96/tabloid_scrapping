@@ -6,7 +6,12 @@ from typing import ClassVar
 import scrapy
 from scrapy.loader import ItemLoader
 
-from tabloid_scraping.items import AddressItem, StoreItem, TabloidImageItem
+from tabloid_scraping.items import (
+    PAGE_KIND_IMAGE,
+    AddressItem,
+    StoreItem,
+    TabloidItem,
+)
 
 
 class TendaSpider(scrapy.Spider):
@@ -19,12 +24,19 @@ class TendaSpider(scrapy.Spider):
     def parse(self, response):
         payload = json.loads(response.body)
         for data in payload["data"]:
-            tabloid_item = ItemLoader(item=TabloidImageItem())
+            tabloid_item = ItemLoader(item=TabloidItem())
             tabloid_item.add_value("start_date", data["startDate"])
             tabloid_item.add_value("end_date", data["endDate"])
             tabloid_item.add_value(
-                "image_urls",
-                [{"order": page["order"], "image_url": page["image"]} for page in data["pages"]],
+                "pages",
+                [
+                    {
+                        "order": page["order"],
+                        "kind": PAGE_KIND_IMAGE,
+                        "url": page["image"],
+                    }
+                    for page in data["pages"]
+                ],
             )
 
             branch = data["branch"]

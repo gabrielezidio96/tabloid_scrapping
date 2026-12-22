@@ -17,7 +17,9 @@ pull:
 
 deployments:
   - name: tenda-daily
-    entrypoint: flows/tenda.py:tenda_crawl
+    entrypoint: flows/crawl.py:crawl
+    parameters:
+      spider: tenda
     work_pool:
       name: local-pool
     schedules:
@@ -30,7 +32,9 @@ deployments:
       - tenda
 
   - name: spani-daily
-    entrypoint: flows/spani.py:spani_crawl
+    entrypoint: flows/crawl.py:crawl
+    parameters:
+      spider: spani
     work_pool:
       name: local-pool
     schedules:

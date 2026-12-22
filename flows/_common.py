@@ -6,7 +6,6 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +20,32 @@ S3_BLOCK_NAME = os.environ.get("TABLOID_S3_BLOCK", "tabloid-s3-bucket")
 PREVIEW_ITEM_LIMIT = 20
 
 
-def load_preview(
-    path: Path,
-    row_builder: Callable[[dict[str, Any]], dict[str, object]],
-    limit: int = PREVIEW_ITEM_LIMIT,
-) -> list[dict[str, object]]:
+def preview_row(item: dict[str, Any]) -> dict[str, object]:
+    """Flatten a generic tabloid item into a preview table row."""
+    store = item.get("store") or {}
+    address = store.get("address") or {}
+    pages = item.get("pages") or []
+    kind_counts: dict[str, int] = {}
+    for page in pages:
+        kind = str(page.get("kind") or "unknown")
+        kind_counts[kind] = kind_counts.get(kind, 0) + 1
+    media = " + ".join(
+        f"{count} {kind}{'' if count == 1 else 's'}"
+        for kind, count in kind_counts.items()
+    )
+    return {
+        "start_date": item.get("start_date"),
+        "end_date": item.get("end_date"),
+        "title": item.get("title"),
+        "store": store.get("name"),
+        "city": address.get("city"),
+        "state": address.get("state"),
+        "pages": len(pages),
+        "media": media or None,
+    }
+
+
+def load_preview(path: Path, limit: int = PREVIEW_ITEM_LIMIT) -> list[dict[str, object]]:
     """Read the first ``limit`` JSON Lines items into flat table rows."""
     rows: list[dict[str, object]] = []
     if not path.exists():
@@ -36,7 +56,7 @@ def load_preview(
             line = line.strip()
             if not line:
                 continue
-            rows.append(row_builder(json.loads(line)))
+            rows.append(preview_row(json.loads(line)))
             if len(rows) >= limit:
                 break
     return rows
@@ -56,12 +76,11 @@ def upload_feed_to_s3(path: Path, key: str) -> str:
 def crawl_and_publish(
     *,
     spider_name: str,
-    display_name: str,
     s3_prefix: str,
-    preview_row_builder: Callable[[dict[str, Any]], dict[str, object]],
 ) -> dict[str, object]:
     """Run a spider, upload its feed to S3, and publish Prefect artifacts."""
     logger = get_run_logger()
+    display_name = spider_name.capitalize()
 
     output_directory = DATA_DIRECTORY / spider_name
     output_directory.mkdir(parents=True, exist_ok=True)
@@ -96,7 +115,7 @@ def crawl_and_publish(
 
     s3_uri = upload_feed_to_s3(output_path, f"{s3_prefix}/{flow_run.id}.jsonl")
 
-    preview_rows = load_preview(output_path, preview_row_builder)
+    preview_rows = load_preview(output_path)
     if preview_rows:
         create_table_artifact(
             table=preview_rows,

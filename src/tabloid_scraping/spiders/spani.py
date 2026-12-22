@@ -6,7 +6,13 @@ from typing import ClassVar
 import scrapy
 from scrapy.loader import ItemLoader
 
-from tabloid_scraping.items import AddressItem, StoreItem, TabloidImageItem
+from tabloid_scraping.items import (
+    PAGE_KIND_IMAGE,
+    PAGE_KIND_PDF,
+    AddressItem,
+    StoreItem,
+    TabloidItem,
+)
 
 STATE_ABBREVIATIONS: dict[str, str] = {
     "Acre": "AC",
@@ -70,23 +76,35 @@ class SpaniSpider(scrapy.Spider):
 
         for tabloide in tabloides:
             node = tabloide["node"]
-            tabloid_item = ItemLoader(item=TabloidImageItem())
+            tabloid_item = ItemLoader(item=TabloidItem())
             tabloid_item.add_value("start_date", node.get("dataInicio"))
             tabloid_item.add_value("end_date", node.get("dataFim"))
             tabloid_item.add_value(
                 "title", (node.get("tabloideRef") or {}).get("nomeTabloide")
             )
 
+            pages = []
             cover_url = self._extract_cover_url(node)
             if cover_url:
-                tabloid_item.add_value(
-                    "image_urls",
-                    [{"order": 0, "image_url": response.urljoin(cover_url)}],
+                pages.append(
+                    {
+                        "order": len(pages),
+                        "kind": PAGE_KIND_IMAGE,
+                        "url": response.urljoin(cover_url),
+                    }
                 )
 
             pdf_url = self._extract_pdf_url(node)
             if pdf_url:
-                tabloid_item.add_value("pdf_url", response.urljoin(pdf_url))
+                pages.append(
+                    {
+                        "order": len(pages),
+                        "kind": PAGE_KIND_PDF,
+                        "url": response.urljoin(pdf_url),
+                    }
+                )
+            if pages:
+                tabloid_item.add_value("pages", pages)
 
             tabloid_item.add_value("store", store)
             yield tabloid_item.load_item()

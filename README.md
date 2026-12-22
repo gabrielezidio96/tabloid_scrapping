@@ -12,17 +12,16 @@ local checkout of the code.
 
 ## Layout
 
-- `flows/tenda.py` — `tenda-crawl` flow; runs `scrapy crawl tenda`, writes a
-  JSON Lines feed to `$TABLOID_DATA_DIR/tenda/<flow-run-id>.jsonl`, uploads it
-  to S3, and publishes a summary artifact plus a preview table artifact.
-- `flows/spani.py` — `spani-crawl` flow; runs `scrapy crawl spani`, writes a
-  JSON Lines feed to `$TABLOID_DATA_DIR/spani/<flow-run-id>.jsonl`, uploads it
-  to S3, and publishes the same artifacts under `spani-*` keys.
-- `flows/_common.py` — shared crawl, S3 upload, and artifact helpers used by
-  both flows.
-- `prefect.yaml` — deployments `tenda-daily` (scheduled `0 7 * * *`) and
-  `spani-daily` (scheduled `30 7 * * *`), both in `America/Sao_Paulo` on the
-  existing `local-pool` process work pool.
+- `flows/crawl.py` — generic `tabloid-crawl` flow parameterized by `spider`
+  (and optional `s3_prefix`); runs `scrapy crawl <spider>`, writes a JSON Lines
+  feed to `$TABLOID_DATA_DIR/<spider>/<flow-run-id>.jsonl`, uploads it to S3,
+  and publishes a summary artifact plus a preview table artifact.
+- `flows/_common.py` — shared crawl, S3 upload, artifact, and preview helpers.
+- `prefect.yaml` — deployments `tenda-daily` (scheduled `0 7 * * *`,
+  `spider: tenda`) and `spani-daily` (scheduled `30 7 * * *`,
+  `spider: spani`), both pointing at `flows/crawl.py:crawl` in
+  `America/Sao_Paulo` on the existing `local-pool` process work pool. A new
+  spider only needs a new deployment block with its `spider` parameter.
 - `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
 - `pyproject.toml` / `uv.lock` — uv-managed dependencies.
 
@@ -31,8 +30,8 @@ local checkout of the code.
 ```bash
 uv sync
 export TABLOID_DATA_DIR=./data
-uv run python -c "from flows.tenda import tenda_crawl; print(tenda_crawl())"
-uv run python -c "from flows.spani import spani_crawl; print(spani_crawl())"
+uv run python -c "from flows.crawl import crawl; print(crawl('tenda'))"
+uv run python -c "from flows.crawl import crawl; print(crawl('spani'))"
 ```
 
 `uv sync` creates `.venv` and installs the pinned dependencies from `uv.lock`.
@@ -69,9 +68,9 @@ uv run prefect block create s3-bucket
 
 Create the credentials block with access to the target bucket, then create an
 `S3Bucket` block named `tabloid-s3-bucket` that references it. The block name
-and key prefix can be overridden with `TABLOID_S3_BLOCK` and
-`TABLOID_S3_PREFIX` (default prefix: `tenda` for the Tenda flow and `spani`
-for the Spani flow). The uploaded key is `<prefix>/<flow-run-id>.jsonl`.
+can be overridden with `TABLOID_S3_BLOCK`; the key prefix defaults to the
+spider name and can be overridden per run with the `s3_prefix` flow parameter.
+The uploaded key is `<prefix>/<flow-run-id>.jsonl`.
 
 ## Artifacts
 
@@ -79,9 +78,13 @@ Each run publishes two artifacts to the Prefect UI, keyed by spider name:
 
 - `<spider>-extraction-summary` — markdown summary with item count, local path,
   and the `s3://` URI of the uploaded feed.
-- `<spider>-extraction-preview` — table with the first 20 extracted items.
-  Tenda shows dates, store, city, state, and page count; Spani additionally
-  shows the tabloid title and whether a PDF URL was captured.
+- `<spider>-extraction-preview` — table with the first 20 extracted items,
+  showing dates, title, store, city, state, page count, and page media kinds
+  (e.g. `2 images`, `1 pdf`, `1 image + 1 pdf`).
+
+Every item stores its flyer as an ordered `pages` list of
+`{"order", "kind", "url"}` entries, where `kind` is `image` or `pdf`, so a
+flyer can be a single image, multiple images, a PDF, or a mix.
 
 The full JSON Lines feed stays in S3 rather than in a Prefect artifact, since
 artifacts are stored in the Prefect database and are meant for small previews
