@@ -16,32 +16,21 @@ pull:
       directory: "{{ fetch-source.directory }}"
 
 deployments:
-  - name: tenda-daily
+  - name: tabloid-daily
     entrypoint: flows/crawl.py:crawl
-    parameters:
-      spider: tenda
     work_pool:
       name: local-pool
     schedules:
       - cron: "0 7 * * *"
         timezone: "America/Sao_Paulo"
         active: true
-    tags:
-      - tabloid
-      - scrapy
-      - tenda
-
-  - name: spani-daily
-    entrypoint: flows/crawl.py:crawl
-    parameters:
-      spider: spani
-    work_pool:
-      name: local-pool
-    schedules:
+        parameters:
+          spider: tenda
       - cron: "30 7 * * *"
         timezone: "America/Sao_Paulo"
         active: true
+        parameters:
+          spider: spani
     tags:
       - tabloid
       - scrapy
-      - spani

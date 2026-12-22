@@ -17,11 +17,12 @@ local checkout of the code.
   feed to `$TABLOID_DATA_DIR/<spider>/<flow-run-id>.jsonl`, uploads it to S3,
   and publishes a summary artifact plus a preview table artifact.
 - `flows/_common.py` — shared crawl, S3 upload, artifact, and preview helpers.
-- `prefect.yaml` — deployments `tenda-daily` (scheduled `0 7 * * *`,
-  `spider: tenda`) and `spani-daily` (scheduled `30 7 * * *`,
-  `spider: spani`), both pointing at `flows/crawl.py:crawl` in
-  `America/Sao_Paulo` on the existing `local-pool` process work pool. A new
-  spider only needs a new deployment block with its `spider` parameter.
+- `prefect.yaml` — a single `tabloid-daily` deployment pointing at
+  `flows/crawl.py:crawl` in `America/Sao_Paulo` on the existing `local-pool`
+  process work pool. Its schedules pass different parameters: `spider: tenda`
+  at `0 7 * * *` and `spider: spani` at `30 7 * * *`. Ad-hoc runs use
+  `prefect deployment run 'tabloid-daily' --param spider=<name>`. A new
+  spider only needs a new schedule entry or an ad-hoc run.
 - `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
 - `pyproject.toml` / `uv.lock` — uv-managed dependencies.
 
