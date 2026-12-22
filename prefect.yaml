@@ -28,3 +28,16 @@ deployments:
       - tabloid
       - scrapy
       - tenda
+
+  - name: spani-daily
+    entrypoint: flows/spani.py:spani_crawl
+    work_pool:
+      name: local-pool
+    schedules:
+      - cron: "30 7 * * *"
+        timezone: "America/Sao_Paulo"
+        active: true
+    tags:
+      - tabloid
+      - scrapy
+      - spani

@@ -5,7 +5,9 @@ from itemloaders.processors import TakeFirst
 class TabloidImageItem(scrapy.Item):
     start_date = scrapy.Field(output_processor=TakeFirst())
     end_date = scrapy.Field(output_processor=TakeFirst())
+    title = scrapy.Field(output_processor=TakeFirst())
     image_urls = scrapy.Field()
+    pdf_url = scrapy.Field(output_processor=TakeFirst())
     store = scrapy.Field(output_processor=TakeFirst())
 
 
@@ -23,6 +25,8 @@ class AddressItem(scrapy.Item):
 
 class StoreItem(scrapy.Item):
     name = scrapy.Field(output_processor=TakeFirst())
+    code = scrapy.Field(output_processor=TakeFirst())
+    slug = scrapy.Field(output_processor=TakeFirst())
     email = scrapy.Field(output_processor=TakeFirst())
     telephone_1 = scrapy.Field(output_processor=TakeFirst())
     telephone_2 = scrapy.Field(output_processor=TakeFirst())

@@ -1,8 +1,8 @@
 # tabloid_scrapping
 
-Prefect deployments for the tabloid spiders. The first flow runs the
-Tenda Atacado Scrapy spider; the repository is structured so more flows can be
-added under `flows/` and registered from the same `prefect.yaml`.
+Prefect deployments for the tabloid spiders. The flows run the Tenda Atacado
+and Spani Atacadista Scrapy spiders; the repository is structured so more flows
+can be added under `flows/` and registered from the same `prefect.yaml`.
 
 There is no Docker image or Compose stack. Deployment registration and the
 worker are plain `prefect` CLI commands run inside the
@@ -15,9 +15,15 @@ local checkout of the code.
 - `flows/tenda.py` — `tenda-crawl` flow; runs `scrapy crawl tenda`, writes a
   JSON Lines feed to `$TABLOID_DATA_DIR/tenda/<flow-run-id>.jsonl`, uploads it
   to S3, and publishes a summary artifact plus a preview table artifact.
-- `prefect.yaml` — deployment `tenda-daily`, scheduled `0 7 * * *` in
-  `America/Sao_Paulo`, on the existing `local-pool` process work pool.
-- `src/tabloid_scraping/` — minimal Scrapy package (spider, items, settings).
+- `flows/spani.py` — `spani-crawl` flow; runs `scrapy crawl spani`, writes a
+  JSON Lines feed to `$TABLOID_DATA_DIR/spani/<flow-run-id>.jsonl`, uploads it
+  to S3, and publishes the same artifacts under `spani-*` keys.
+- `flows/_common.py` — shared crawl, S3 upload, and artifact helpers used by
+  both flows.
+- `prefect.yaml` — deployments `tenda-daily` (scheduled `0 7 * * *`) and
+  `spani-daily` (scheduled `30 7 * * *`), both in `America/Sao_Paulo` on the
+  existing `local-pool` process work pool.
+- `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
 - `pyproject.toml` / `uv.lock` — uv-managed dependencies.
 
 ## Local validation
@@ -26,6 +32,7 @@ local checkout of the code.
 uv sync
 export TABLOID_DATA_DIR=./data
 uv run python -c "from flows.tenda import tenda_crawl; print(tenda_crawl())"
+uv run python -c "from flows.spani import spani_crawl; print(spani_crawl())"
 ```
 
 `uv sync` creates `.venv` and installs the pinned dependencies from `uv.lock`.
@@ -63,17 +70,18 @@ uv run prefect block create s3-bucket
 Create the credentials block with access to the target bucket, then create an
 `S3Bucket` block named `tabloid-s3-bucket` that references it. The block name
 and key prefix can be overridden with `TABLOID_S3_BLOCK` and
-`TABLOID_S3_PREFIX` (default prefix: `tenda`). The uploaded key is
-`<prefix>/<flow-run-id>.jsonl`.
+`TABLOID_S3_PREFIX` (default prefix: `tenda` for the Tenda flow and `spani`
+for the Spani flow). The uploaded key is `<prefix>/<flow-run-id>.jsonl`.
 
 ## Artifacts
 
-Each run publishes two artifacts to the Prefect UI:
+Each run publishes two artifacts to the Prefect UI, keyed by spider name:
 
-- `tenda-extraction-summary` — markdown summary with item count, local path,
+- `<spider>-extraction-summary` — markdown summary with item count, local path,
   and the `s3://` URI of the uploaded feed.
-- `tenda-extraction-preview` — table with the first 20 extracted items
-  (dates, store, city, state, page count).
+- `<spider>-extraction-preview` — table with the first 20 extracted items.
+  Tenda shows dates, store, city, state, and page count; Spani additionally
+  shows the tabloid title and whether a PDF URL was captured.
 
 The full JSON Lines feed stays in S3 rather than in a Prefect artifact, since
 artifacts are stored in the Prefect database and are meant for small previews
@@ -103,7 +111,9 @@ PREFECT_API_URL=http://homelab-prefect-0b3365-100-79-8-86.sslip.io/api \
 
 Set `PREFECT_API_KEY` as well if the server requires authentication. Pull steps
 are stored on the server at deploy time, so a flow run keeps using the old pull
-steps until the deployment is re-registered.
+steps until the deployment is re-registered. Because the pull step clones
+`main`, commit and push flow/spider changes before triggering a run so the
+worker sees the new code.
 
 ## Dokploy (`homelab-prefect-boyuea`)
 

@@ -1,0 +1,120 @@
+"""Shared helpers for the tabloid Scrapy Prefect flows."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from prefect import get_run_logger, task
+from prefect.artifacts import create_markdown_artifact, create_table_artifact
+from prefect.runtime import flow_run
+from prefect_aws.s3 import S3Bucket
+
+DATA_DIRECTORY = Path(os.environ.get("TABLOID_DATA_DIR", "/opt/tabloid/data"))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+S3_BLOCK_NAME = os.environ.get("TABLOID_S3_BLOCK", "tabloid-s3-bucket")
+PREVIEW_ITEM_LIMIT = 20
+
+
+def load_preview(
+    path: Path,
+    row_builder: Callable[[dict[str, Any]], dict[str, object]],
+    limit: int = PREVIEW_ITEM_LIMIT,
+) -> list[dict[str, object]]:
+    """Read the first ``limit`` JSON Lines items into flat table rows."""
+    rows: list[dict[str, object]] = []
+    if not path.exists():
+        return rows
+
+    with path.open(encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            rows.append(row_builder(json.loads(line)))
+            if len(rows) >= limit:
+                break
+    return rows
+
+
+@task
+def upload_feed_to_s3(path: Path, key: str) -> str:
+    """Upload the JSON Lines feed and return its ``s3://`` URI."""
+    logger = get_run_logger()
+    s3_bucket = S3Bucket.load(S3_BLOCK_NAME)
+    uploaded_key = s3_bucket.upload_from_path(path, key)
+    s3_uri = f"s3://{s3_bucket.bucket_name}/{uploaded_key}"
+    logger.info("Uploaded %s to %s", path, s3_uri)
+    return s3_uri
+
+
+def crawl_and_publish(
+    *,
+    spider_name: str,
+    display_name: str,
+    s3_prefix: str,
+    preview_row_builder: Callable[[dict[str, Any]], dict[str, object]],
+) -> dict[str, object]:
+    """Run a spider, upload its feed to S3, and publish Prefect artifacts."""
+    logger = get_run_logger()
+
+    output_directory = DATA_DIRECTORY / spider_name
+    output_directory.mkdir(parents=True, exist_ok=True)
+    output_path = output_directory / f"{flow_run.id}.jsonl"
+
+    command = [
+        sys.executable,
+        "-m",
+        "scrapy",
+        "crawl",
+        spider_name,
+        "-s",
+        "FEED_EXPORT_ENCODING=utf-8",
+        "-O",
+        str(output_path),
+    ]
+    # The Scrapy package uses a src/ layout and is not installed as a package,
+    # so expose it to the subprocess explicitly.
+    environment = os.environ.copy()
+    source_directory = str(PROJECT_ROOT / "src")
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [source_directory, environment.get("PYTHONPATH", "")]
+    ).rstrip(os.pathsep)
+
+    logger.info("Running: %s", " ".join(command))
+    result = subprocess.run(command, cwd=PROJECT_ROOT, env=environment, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"The {spider_name} spider exited with code {result.returncode}.")
+
+    item_count = sum(1 for _ in output_path.open(encoding="utf-8")) if output_path.exists() else 0
+    logger.info("Scraped %s items into %s", item_count, output_path)
+
+    s3_uri = upload_feed_to_s3(output_path, f"{s3_prefix}/{flow_run.id}.jsonl")
+
+    preview_rows = load_preview(output_path, preview_row_builder)
+    if preview_rows:
+        create_table_artifact(
+            table=preview_rows,
+            key=f"{spider_name}-extraction-preview",
+            description=f"First {len(preview_rows)} of {item_count} extracted {display_name} items.",
+        )
+
+    create_markdown_artifact(
+        markdown=(
+            f"# {display_name} extraction\n\n"
+            f"- **Flow run:** `{flow_run.id}`\n"
+            f"- **Items extracted:** {item_count}\n"
+            f"- **Local feed:** `{output_path}`\n"
+            f"- **S3 object:** `{s3_uri}`\n"
+            f"- **Preview rows:** {len(preview_rows)} of {item_count}\n"
+        ),
+        key=f"{spider_name}-extraction-summary",
+        description=f"Summary of the {display_name} crawl and where the full feed was stored.",
+    )
+
+    return {"items": item_count, "path": str(output_path), "s3_uri": s3_uri}
