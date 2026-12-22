@@ -89,18 +89,21 @@ process worker launches the entrypoint with `uv run` when
 environment. The worker must have the `git` CLI and `uv` installed; the old
 urllib-based archive pull only existed for the stock image that lacked git.
 
-## Deployment registration (GitHub Actions)
+## Deployment registration
 
-`.github/workflows/deploy.yml` runs `uv sync --locked` followed by
-`uv run prefect deploy --all --no-prompt` on pushes to `main` that touch
-`prefect.yaml`, `flows/`, `src/`, `pyproject.toml`, `uv.lock` or the workflow
-itself. It can also be triggered manually with `workflow_dispatch`.
+Deployments are registered manually from a machine that can reach the Prefect
+API (for example over Tailscale). After changing `prefect.yaml`, `flows/`,
+`src/`, `pyproject.toml` or `uv.lock`, run:
 
-Add these GitHub Actions secrets to the repository:
+```bash
+uv sync --locked
+PREFECT_API_URL=http://homelab-prefect-0b3365-100-79-8-86.sslip.io/api \
+  uv run --no-sync prefect deploy --all --no-prompt
+```
 
-- `PREFECT_API_URL` — the homelab Prefect API, e.g.
-  `http://homelab-prefect-0b3365-100-79-8-86.sslip.io/api`.
-- `PREFECT_API_KEY` — only if the server requires authentication.
+Set `PREFECT_API_KEY` as well if the server requires authentication. Pull steps
+are stored on the server at deploy time, so a flow run keeps using the old pull
+steps until the deployment is re-registered.
 
 ## Dokploy (`homelab-prefect-boyuea`)
 
