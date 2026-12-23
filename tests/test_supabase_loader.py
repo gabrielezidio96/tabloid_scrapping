@@ -163,6 +163,20 @@ def test_upsert_transformed_posts_rows_and_maps_ids(tenda_item):
         assert "id" not in row
         assert "pages" not in row
         assert not (set(row) & STORE_LOCATION_COLUMNS)
+        for removed in (
+            "hours_week",
+            "hours_saturday",
+            "hours_sunday",
+            "hours_holiday",
+            "is_closed",
+            "has_delivery",
+            "has_pickup",
+        ):
+            assert removed not in row
+        assert row["hours_week_opening"] == "1970-01-01 07:00:00"
+        assert row["hours_week_closing"] == "1970-01-01 22:00:00"
+        assert row["hours_sunday_opening"] == "1970-01-01 08:00:00"
+        assert row["hours_sunday_closing"] == "1970-01-01 18:00:00"
 
     assert locations_call["on_conflict"] == "store_id"
     assert locations_call["select"] is None

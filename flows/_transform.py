@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -31,9 +32,11 @@ LOCATION_HASH_FIELDS = (
     "zip_code",
 )
 STORE_HASH_FIELDS = ("name", *LOCATION_HASH_FIELDS)
-
-TRUE_STRINGS = {"1", "true", "t", "yes", "y"}
-FALSE_STRINGS = {"0", "false", "f", "no", "n"}
+HOURS_FIELDS = ("hours_week", "hours_saturday", "hours_sunday", "hours_holiday")
+HOURS_ANCHOR_DATE = "1970-01-01"
+_HOURS_RANGE_RE = re.compile(
+    r"^\s*(\d{1,2}):(\d{2})\s*[-\u2013\u2014]\s*(\d{1,2}):(\d{2})\s*$"
+)
 
 
 @dataclass
@@ -71,22 +74,31 @@ def normalize_text(value: Any) -> str | None:
     return None
 
 
-def normalize_bool(value: Any) -> bool | None:
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        if value == 1:
-            return True
-        if value == 0:
-            return False
-        return None
-    if isinstance(value, str):
-        lowered = value.strip().casefold()
-        if lowered in TRUE_STRINGS:
-            return True
-        if lowered in FALSE_STRINGS:
-            return False
-    return None
+def parse_hours(value: Any) -> tuple[str | None, str | None]:
+    """Split an ``HH:MM-HH:MM`` range into anchor-date timestamp strings.
+
+    Source hours are recurring local wall-clock ranges with no date, so the
+    fixed ``1970-01-01`` date is used as a sentinel. Missing, malformed, or
+    multi-range values return ``(None, None)``.
+    """
+    text = normalize_text(value)
+    if text is None:
+        return None, None
+    match = _HOURS_RANGE_RE.match(text)
+    if match is None:
+        return None, None
+    open_hour, open_minute, close_hour, close_minute = map(int, match.groups())
+    if not (
+        0 <= open_hour <= 23
+        and 0 <= open_minute <= 59
+        and 0 <= close_hour <= 23
+        and 0 <= close_minute <= 59
+    ):
+        return None, None
+    return (
+        f"{HOURS_ANCHOR_DATE} {open_hour:02d}:{open_minute:02d}:00",
+        f"{HOURS_ANCHOR_DATE} {close_hour:02d}:{close_minute:02d}:00",
+    )
 
 
 def normalize_float(value: Any) -> float | None:
@@ -192,14 +204,11 @@ def _normalize_store(
         "telephone_1": normalize_text(raw_store.get("telephone_1")),
         "telephone_2": normalize_text(raw_store.get("telephone_2")),
         "whatsapp": normalize_text(raw_store.get("whatsapp")),
-        "hours_week": normalize_text(raw_store.get("hours_week")),
-        "hours_saturday": normalize_text(raw_store.get("hours_saturday")),
-        "hours_sunday": normalize_text(raw_store.get("hours_sunday")),
-        "hours_holiday": normalize_text(raw_store.get("hours_holiday")),
-        "is_closed": normalize_bool(raw_store.get("is_closed")),
-        "has_delivery": normalize_bool(raw_store.get("has_delivery")),
-        "has_pickup": normalize_bool(raw_store.get("has_pickup")),
     }
+    for hours_field in HOURS_FIELDS:
+        opening, closing = parse_hours(raw_store.get(hours_field))
+        row[f"{hours_field}_opening"] = opening
+        row[f"{hours_field}_closing"] = closing
 
     address_values = {
         "address_line_1": normalize_text(address.get("address_line_1")),

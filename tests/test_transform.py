@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from flows._transform import transform_feed, transform_items
+from flows._transform import parse_hours, transform_feed, transform_items
 
 STORE_ROW_KEYS = {
     "source",
@@ -16,13 +16,14 @@ STORE_ROW_KEYS = {
     "telephone_1",
     "telephone_2",
     "whatsapp",
-    "hours_week",
-    "hours_saturday",
-    "hours_sunday",
-    "hours_holiday",
-    "is_closed",
-    "has_delivery",
-    "has_pickup",
+    "hours_week_opening",
+    "hours_week_closing",
+    "hours_saturday_opening",
+    "hours_saturday_closing",
+    "hours_sunday_opening",
+    "hours_sunday_closing",
+    "hours_holiday_opening",
+    "hours_holiday_closing",
 }
 STORE_LOCATION_ROW_KEYS = {
     "store_source_key",
@@ -94,6 +95,14 @@ def test_tenda_shared_flyer_collapses_branches_and_drops_pages(tenda_item):
     assert leme["source_key"] == "code:CT62"
     assert "address_line_1" not in leme
     assert "latitude" not in leme
+    assert leme["hours_week_opening"] == "1970-01-01 07:00:00"
+    assert leme["hours_week_closing"] == "1970-01-01 22:00:00"
+    assert leme["hours_saturday_opening"] == "1970-01-01 07:00:00"
+    assert leme["hours_saturday_closing"] == "1970-01-01 22:00:00"
+    assert leme["hours_sunday_opening"] == "1970-01-01 08:00:00"
+    assert leme["hours_sunday_closing"] == "1970-01-01 18:00:00"
+    assert leme["hours_holiday_opening"] == "1970-01-01 08:00:00"
+    assert leme["hours_holiday_closing"] == "1970-01-01 18:00:00"
 
     locations_by_store = {row["store_source_key"]: row for row in result.store_locations}
     assert set(locations_by_store) == {"code:CT62", "code:CT59"}
@@ -155,11 +164,14 @@ def test_spani_dates_use_local_date_and_missing_fields_become_none(spani_item):
     assert americanas["code"] == "25"
     assert americanas["email"] is None
     assert americanas["telephone_2"] is None
-    assert americanas["hours_saturday"] is None
-    assert americanas["is_closed"] is None
-    assert americanas["has_delivery"] is None
-    assert americanas["has_pickup"] is None
-    assert americanas["hours_week"] == "07:00 - 22:00"
+    assert americanas["hours_saturday_opening"] is None
+    assert americanas["hours_saturday_closing"] is None
+    assert americanas["hours_week_opening"] == "1970-01-01 07:00:00"
+    assert americanas["hours_week_closing"] == "1970-01-01 22:00:00"
+    assert americanas["hours_sunday_opening"] == "1970-01-01 07:00:00"
+    assert americanas["hours_sunday_closing"] == "1970-01-01 18:00:00"
+    assert americanas["hours_holiday_opening"] == "1970-01-01 07:00:00"
+    assert americanas["hours_holiday_closing"] == "1970-01-01 18:00:00"
 
     locations_by_store = {row["store_source_key"]: row for row in result.store_locations}
     americanas_location = locations_by_store["code:25"]
@@ -265,15 +277,53 @@ def test_types_are_normalized(tenda_item):
     row = result.stores[0]
     assert row["name"] == "Leme"
     assert row["email"] is None
-    assert row["is_closed"] is False
-    assert row["has_delivery"] is True
-    assert row["has_pickup"] is None
+    assert "is_closed" not in row
+    assert "has_delivery" not in row
+    assert "has_pickup" not in row
 
     location = result.store_locations[0]
     assert location["state_code"] == "SP"
     assert location["latitude"] == -22.5
     assert location["longitude"] is None
     assert location["number"] == "17"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("07:00-22:00", ("1970-01-01 07:00:00", "1970-01-01 22:00:00")),
+        ("07:00 - 22:00", ("1970-01-01 07:00:00", "1970-01-01 22:00:00")),
+        (" 7:00 - 8:05 ", ("1970-01-01 07:00:00", "1970-01-01 08:05:00")),
+        ("10:00\u201320:00", ("1970-01-01 10:00:00", "1970-01-01 20:00:00")),
+        ("22:00-07:00", ("1970-01-01 22:00:00", "1970-01-01 07:00:00")),
+        ("", (None, None)),
+        (None, (None, None)),
+        ("Fechado", (None, None)),
+        ("07:00", (None, None)),
+        ("07:00-22:00, 23:00-23:30", (None, None)),
+        ("24:00-22:00", (None, None)),
+        ("07:60-22:00", (None, None)),
+    ],
+)
+def test_parse_hours_splits_single_ranges(value, expected):
+    assert parse_hours(value) == expected
+
+
+def test_invalid_hours_become_null_without_skipping_item(tenda_item):
+    item = tenda_item()
+    item["store"]["hours_week"] = "07:00-22:00, 23:00-23:30"
+    item["store"]["hours_sunday"] = "Fechado"
+
+    result = transform_items([item], source="tenda", feed_key="tenda/run-8.jsonl")
+
+    assert result.items_skipped == 0
+    row = result.stores[0]
+    assert row["hours_week_opening"] is None
+    assert row["hours_week_closing"] is None
+    assert row["hours_sunday_opening"] is None
+    assert row["hours_sunday_closing"] is None
+    assert row["hours_saturday_opening"] == "1970-01-01 07:00:00"
+    assert row["hours_saturday_closing"] == "1970-01-01 22:00:00"
 
 
 def test_cities_deduplicate_across_accent_and_case_variants(tenda_item):

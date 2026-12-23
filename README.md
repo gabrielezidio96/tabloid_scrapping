@@ -44,7 +44,8 @@ local checkout of the code.
   deployment exposes `flows/load.py:load` for the same spider names without a
   schedule.
 - `supabase/migrations/` — initial schema (tables, constraints, indexes, RLS)
-  and the follow-up backfill/drop migration for legacy inline store locations.
+  and follow-up migrations for legacy inline store locations, seen timestamps,
+  and split store hours/service flags.
 - `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
 - `tests/` — pytest coverage for the transform, Supabase row mapping/upserts,
   and feed-key helpers.
@@ -108,9 +109,12 @@ Apply the SQL files in `supabase/migrations/` in order to the Supabase project
 initial migration creates the normalized schema below. The follow-up
 `20261223000001_split_store_locations.sql` backfills `cities` and
 `store_locations` from legacy inline address columns on `stores` and then drops
-those columns (a no-op on fresh databases), and
+those columns (a no-op on fresh databases),
 `20261223000002_drop_seen_timestamps.sql` removes any legacy first/last seen
-tracking columns.
+tracking columns, and `20261223000003_store_hours_and_drop_flags.sql` adds the
+split opening/closing timestamp columns, backfills parseable existing hours,
+and drops the old hours text columns plus `is_closed`, `has_delivery`, and
+`has_pickup`.
 
 The schema includes:
 
@@ -119,8 +123,9 @@ The schema includes:
 - `cities` — one row per `(state_code, normalized_name)` shared across sources,
   with a display `name` and an accent/case/whitespace-normalized lookup key.
 - `stores` — one row per physical store per source (`source`, `source_key`
-  unique), with contact, hours, and service flags. Address columns are not
-  stored here.
+  unique), with contact details and opening/closing `timestamp` columns for
+  weekday, Saturday, Sunday, and holiday hours. Service flags are not stored,
+  and address columns are not stored here.
 - `store_locations` — one current location per store (`store_id` unique FK),
   with address lines, number, district, zip code, latitude, longitude,
   `city_id` and `state_code` references. A later load overwrites an existing
@@ -170,6 +175,13 @@ repo.
   source provides one (Tenda flyer id), otherwise
   `hash:<sha256 of source/title/start_date/end_date>`. Spani dates are
   normalized to the local date (no UTC shift).
+- Store hours are split into opening/closing `timestamp` columns for each of
+  `hours_week`, `hours_saturday`, `hours_sunday`, and `hours_holiday`. Scraped
+  values are local wall-clock ranges (`07:00-22:00` or `07:00 - 22:00`); they
+  are anchored to the fixed sentinel date `1970-01-01` and sent as
+  `YYYY-MM-DD HH:MM:SS`. Empty or non-single-range values become null and the
+  store still loads. `is_closed`, `has_delivery`, and `has_pickup` stay in the
+  raw S3 feeds but are not loaded into Supabase.
 - Locations are split from stores: each valid store gets one `store_locations`
   row with its address fields and coordinates. States are uppercased 2-letter
   codes; city names are matched by an accent-stripped, casefolded, whitespace-
