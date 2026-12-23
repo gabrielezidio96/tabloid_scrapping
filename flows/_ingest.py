@@ -22,7 +22,10 @@ def build_load_markdown(
         f"- **Feed:** `{summary['feed_key']}`",
         f"- **Items read:** {summary['items_read']}",
         f"- **Items skipped:** {summary['items_skipped']}",
+        f"- **States upserted:** {summary['states_upserted']}",
+        f"- **Cities upserted:** {summary['cities_upserted']}",
         f"- **Stores upserted:** {summary['stores_upserted']}",
+        f"- **Store locations upserted:** {summary['store_locations_upserted']}",
         f"- **Flyers upserted:** {summary['flyers_upserted']}",
         f"- **Flyer/store links upserted:** {summary['flyer_stores_upserted']}",
     ]
@@ -41,10 +44,14 @@ def transform_feed_task(path: str, spider: str, feed_key: str) -> TransformResul
     logger = get_run_logger()
     result = transform_feed(Path(path), source=spider, feed_key=feed_key)
     logger.info(
-        "Transformed %s %s items: %s stores, %s flyers, %s links, %s skipped",
+        "Transformed %s %s items: %s states, %s cities, %s stores, "
+        "%s store locations, %s flyers, %s links, %s skipped",
         result.items_read,
         spider,
+        len(result.states),
+        len(result.cities),
         len(result.stores),
+        len(result.store_locations),
         len(result.flyers),
         len(result.flyer_stores),
         result.items_skipped,
@@ -59,8 +66,12 @@ def upsert_feed_task(result: TransformResult) -> dict[str, int]:
     logger = get_run_logger()
     counts = upsert_transformed(result)
     logger.info(
-        "Upserted into Supabase: %s stores, %s flyers, %s links",
+        "Upserted into Supabase: %s states, %s cities, %s stores, "
+        "%s store locations, %s flyers, %s links",
+        counts["states_upserted"],
+        counts["cities_upserted"],
         counts["stores_upserted"],
+        counts["store_locations_upserted"],
         counts["flyers_upserted"],
         counts["flyer_stores_upserted"],
     )

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime
 from typing import Any, Self
 
 import httpx
@@ -171,29 +170,28 @@ def _chunks(rows: Sequence[dict[str, Any]], size: int) -> Iterator[list[dict[str
         yield list(rows[start : start + size])
 
 
-def _utc_timestamp(value: datetime | str | None) -> str:
-    if value is None:
-        return datetime.now(UTC).isoformat()
-    if isinstance(value, str):
-        return value
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).isoformat()
-
-
 def upsert_transformed(
     result: TransformResult,
     *,
     client: SupabaseRestClient | None = None,
-    seen_at: datetime | str | None = None,
 ) -> dict[str, int]:
-    """Upsert stores, flyers, and flyer/store links; returns affected row counts."""
+    """Upsert lookup, store, location, flyer, and link rows; returns row counts."""
     counts = {
+        "states_upserted": len(result.states),
+        "cities_upserted": len(result.cities),
         "stores_upserted": len(result.stores),
+        "store_locations_upserted": len(result.store_locations),
         "flyers_upserted": len(result.flyers),
         "flyer_stores_upserted": len(result.flyer_stores),
     }
-    if not (result.stores or result.flyers or result.flyer_stores):
+    if not (
+        result.states
+        or result.cities
+        or result.stores
+        or result.store_locations
+        or result.flyers
+        or result.flyer_stores
+    ):
         return counts
 
     owns_client = client is None
@@ -201,11 +199,39 @@ def upsert_transformed(
         client = create_supabase_rest_client()
 
     try:
-        timestamp = _utc_timestamp(seen_at)
+        for chunk in _chunks(result.states, UPSERT_CHUNK_SIZE):
+            client.upsert(
+                "states",
+                chunk,
+                on_conflict="code",
+            )
+
+        city_ids: dict[tuple[str, str], str] = {}
+        for chunk in _chunks(result.cities, UPSERT_CHUNK_SIZE):
+            records = client.upsert(
+                "cities",
+                chunk,
+                on_conflict="state_code,normalized_name",
+                returning="id,state_code,normalized_name",
+            )
+            for record in records:
+                city_ids[(record["state_code"], record["normalized_name"])] = record[
+                    "id"
+                ]
+
+        missing_cities = [
+            (row["state_code"], row["normalized_name"])
+            for row in result.cities
+            if (row["state_code"], row["normalized_name"]) not in city_ids
+        ]
+        if missing_cities:
+            raise SupabaseRestError(
+                f"Supabase did not return ids for {len(missing_cities)} city row(s): "
+                f"{missing_cities[:5]}"
+            )
 
         store_ids: dict[str, str] = {}
-        store_rows = [{**row, "last_seen_at": timestamp} for row in result.stores]
-        for chunk in _chunks(store_rows, UPSERT_CHUNK_SIZE):
+        for chunk in _chunks(result.stores, UPSERT_CHUNK_SIZE):
             records = client.upsert(
                 "stores",
                 chunk,
@@ -226,9 +252,52 @@ def upsert_transformed(
                 f"{missing_stores[:5]}"
             )
 
+        location_rows: list[dict[str, Any]] = []
+        for location in result.store_locations:
+            store_key = location["store_source_key"]
+            try:
+                store_id = store_ids[store_key]
+            except KeyError as exc:
+                raise SupabaseRestError(
+                    f"Missing id for store location's store {store_key!r}"
+                ) from exc
+
+            state_code = location["state_code"]
+            normalized_city = location["city_normalized_name"]
+            city_id: str | None = None
+            if state_code is not None and normalized_city is not None:
+                try:
+                    city_id = city_ids[(state_code, normalized_city)]
+                except KeyError as exc:
+                    raise SupabaseRestError(
+                        f"Missing id for city {state_code!r}/{normalized_city!r} "
+                        f"on store location {store_key!r}"
+                    ) from exc
+
+            location_rows.append(
+                {
+                    "store_id": store_id,
+                    "address_line_1": location["address_line_1"],
+                    "address_line_2": location["address_line_2"],
+                    "number": location["number"],
+                    "district": location["district"],
+                    "city_id": city_id,
+                    "state_code": state_code,
+                    "zip_code": location["zip_code"],
+                    "latitude": location["latitude"],
+                    "longitude": location["longitude"],
+                }
+            )
+
+        for chunk in _chunks(location_rows, UPSERT_CHUNK_SIZE):
+            client.upsert(
+                "store_locations",
+                chunk,
+                on_conflict="store_id",
+            )
+
         flyer_ids: dict[str, str] = {}
-        flyer_rows = [{**row, "last_seen_at": timestamp} for row in result.flyers]
-        for chunk in _chunks(flyer_rows, UPSERT_CHUNK_SIZE):
+        for chunk in _chunks(result.flyers, UPSERT_CHUNK_SIZE):
             records = client.upsert(
                 "flyers",
                 chunk,
@@ -264,7 +333,6 @@ def upsert_transformed(
                 {
                     "flyer_id": flyer_id,
                     "store_id": store_id,
-                    "last_seen_at": timestamp,
                 }
             )
 

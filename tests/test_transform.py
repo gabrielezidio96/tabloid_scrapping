@@ -23,16 +23,21 @@ STORE_ROW_KEYS = {
     "is_closed",
     "has_delivery",
     "has_pickup",
+}
+STORE_LOCATION_ROW_KEYS = {
+    "store_source_key",
     "address_line_1",
     "address_line_2",
     "number",
     "district",
-    "city",
-    "state",
+    "state_code",
+    "city_normalized_name",
     "zip_code",
     "latitude",
     "longitude",
 }
+STATE_ROW_KEYS = {"code"}
+CITY_ROW_KEYS = {"state_code", "name", "normalized_name"}
 FLYER_ROW_KEYS = {
     "source",
     "source_key",
@@ -46,7 +51,14 @@ LINK_ROW_KEYS = {"flyer_source_key", "store_source_key"}
 
 
 def _all_rows(result):
-    return result.stores + result.flyers + result.flyer_stores
+    return (
+        result.states
+        + result.cities
+        + result.stores
+        + result.store_locations
+        + result.flyers
+        + result.flyer_stores
+    )
 
 
 def test_tenda_shared_flyer_collapses_branches_and_drops_pages(tenda_item):
@@ -60,6 +72,9 @@ def test_tenda_shared_flyer_collapses_branches_and_drops_pages(tenda_item):
     assert result.items_read == 2
     assert result.items_skipped == 0
     assert len(result.stores) == 2
+    assert len(result.store_locations) == 2
+    assert len(result.states) == 1
+    assert len(result.cities) == 2
     assert len(result.flyers) == 1
     assert len(result.flyer_stores) == 2
 
@@ -77,9 +92,31 @@ def test_tenda_shared_flyer_collapses_branches_and_drops_pages(tenda_item):
     leme = stores_by_code["CT62"]
     assert set(leme) == STORE_ROW_KEYS
     assert leme["source_key"] == "code:CT62"
-    assert leme["address_line_2"] is None
-    assert leme["latitude"] == -22.18395
-    assert leme["state"] == "SP"
+    assert "address_line_1" not in leme
+    assert "latitude" not in leme
+
+    locations_by_store = {row["store_source_key"]: row for row in result.store_locations}
+    assert set(locations_by_store) == {"code:CT62", "code:CT59"}
+    leme_location = locations_by_store["code:CT62"]
+    assert set(leme_location) == STORE_LOCATION_ROW_KEYS
+    assert leme_location["address_line_1"] == "Rua A"
+    assert leme_location["address_line_2"] is None
+    assert leme_location["number"] == "17"
+    assert leme_location["district"] == "Barra Funda"
+    assert leme_location["state_code"] == "SP"
+    assert leme_location["city_normalized_name"] == "leme"
+    assert leme_location["zip_code"] == "13617-260"
+    assert leme_location["latitude"] == -22.18395
+    assert leme_location["longitude"] == -47.38152
+
+    assert result.states == [{"code": "SP"}]
+    assert set(result.states[0]) == STATE_ROW_KEYS
+    cities_by_key = {
+        (row["state_code"], row["normalized_name"]): row["name"]
+        for row in result.cities
+    }
+    assert cities_by_key == {("SP", "leme"): "Leme", ("SP", "matao"): "Matão"}
+    assert all(set(row) == CITY_ROW_KEYS for row in result.cities)
 
     links = {
         (row["flyer_source_key"], row["store_source_key"])
@@ -99,6 +136,9 @@ def test_spani_dates_use_local_date_and_missing_fields_become_none(spani_item):
     result = transform_items(items, source="spani", feed_key="spani/run-2.jsonl")
 
     assert len(result.stores) == 2
+    assert len(result.store_locations) == 2
+    assert len(result.states) == 1
+    assert len(result.cities) == 2
     assert len(result.flyers) == 1
     assert len(result.flyer_stores) == 2
 
@@ -119,9 +159,23 @@ def test_spani_dates_use_local_date_and_missing_fields_become_none(spani_item):
     assert americanas["is_closed"] is None
     assert americanas["has_delivery"] is None
     assert americanas["has_pickup"] is None
-    assert americanas["address_line_2"] is None
-    assert americanas["number"] is None
     assert americanas["hours_week"] == "07:00 - 22:00"
+
+    locations_by_store = {row["store_source_key"]: row for row in result.store_locations}
+    americanas_location = locations_by_store["code:25"]
+    assert set(americanas_location) == STORE_LOCATION_ROW_KEYS
+    assert (
+        americanas_location["address_line_1"]
+        == "Av. Nossa Senhora de Fátima 3.252"
+    )
+    assert americanas_location["address_line_2"] is None
+    assert americanas_location["number"] is None
+    assert americanas_location["district"] == "Vila Israel"
+    assert americanas_location["state_code"] == "SP"
+    assert americanas_location["city_normalized_name"] == "americana"
+    assert americanas_location["zip_code"] == "13478-540"
+    assert americanas_location["latitude"] == -22.7481187
+    assert americanas_location["longitude"] == -47.3009061612
     assert "spani.pdf" not in json.dumps(_all_rows(result))
     assert "pages" not in json.dumps(_all_rows(result))
 
@@ -136,6 +190,7 @@ def test_store_key_falls_back_to_slug_then_hash(tenda_item, spani_item):
     assert "slug:americana" in keys
     assert any(key.startswith("hash:") for key in keys)
     assert len(result.stores) == 2
+    assert len(result.store_locations) == 2
 
 
 def test_tenda_fallback_keys_are_deterministic_without_external_id(tenda_item):
@@ -156,6 +211,10 @@ def test_tenda_fallback_keys_are_deterministic_without_external_id(tenda_item):
     assert first.flyers[0]["title"] is None
     assert first.stores[0]["source_key"] == second.stores[0]["source_key"]
     assert first.flyers[0]["source_key"] == second.flyers[0]["source_key"]
+    assert (
+        first.store_locations[0]["store_source_key"]
+        == first.stores[0]["source_key"]
+    )
 
 
 def test_invalid_items_are_skipped_and_duplicates_collapse(tenda_item):
@@ -175,6 +234,9 @@ def test_invalid_items_are_skipped_and_duplicates_collapse(tenda_item):
     assert result.items_read == 6
     assert result.items_skipped == 4
     assert len(result.stores) == 1
+    assert len(result.store_locations) == 1
+    assert len(result.states) == 1
+    assert len(result.cities) == 1
     assert len(result.flyers) == 1
     assert len(result.flyer_stores) == 1
     reasons = {skipped.line: skipped.reasons for skipped in result.skipped}
@@ -206,10 +268,49 @@ def test_types_are_normalized(tenda_item):
     assert row["is_closed"] is False
     assert row["has_delivery"] is True
     assert row["has_pickup"] is None
-    assert row["state"] == "SP"
-    assert row["latitude"] == -22.5
-    assert row["longitude"] is None
-    assert row["number"] == "17"
+
+    location = result.store_locations[0]
+    assert location["state_code"] == "SP"
+    assert location["latitude"] == -22.5
+    assert location["longitude"] is None
+    assert location["number"] == "17"
+
+
+def test_cities_deduplicate_across_accent_and_case_variants(tenda_item):
+    items = [
+        tenda_item(code="CT62", city="São Paulo"),
+        tenda_item(code="CT59", city="sao paulo"),
+    ]
+
+    result = transform_items(items, source="tenda", feed_key="tenda/run-6.jsonl")
+
+    assert len(result.store_locations) == 2
+    assert {row["city_normalized_name"] for row in result.store_locations} == {
+        "sao paulo"
+    }
+    assert result.cities == [
+        {"state_code": "SP", "name": "São Paulo", "normalized_name": "sao paulo"}
+    ]
+
+
+def test_store_without_address_still_gets_empty_location(tenda_item):
+    item = tenda_item()
+    item["store"].pop("address")
+
+    result = transform_items([item], source="tenda", feed_key="tenda/run-7.jsonl")
+
+    assert len(result.stores) == 1
+    assert len(result.store_locations) == 1
+    location = result.store_locations[0]
+    assert set(location) == STORE_LOCATION_ROW_KEYS
+    assert location["store_source_key"] == "code:CT62"
+    assert all(
+        value is None
+        for key, value in location.items()
+        if key != "store_source_key"
+    )
+    assert result.states == []
+    assert result.cities == []
 
 
 def test_transform_feed_reads_jsonl_and_rejects_malformed_line(tmp_path, tenda_item):
@@ -221,6 +322,7 @@ def test_transform_feed_reads_jsonl_and_rejects_malformed_line(tmp_path, tenda_i
     result = transform_feed(feed, source="tenda", feed_key="tenda/feed.jsonl")
     assert result.items_read == 2
     assert len(result.stores) == 2
+    assert len(result.store_locations) == 2
     assert len(result.flyers) == 1
 
     broken = tmp_path / "broken.jsonl"

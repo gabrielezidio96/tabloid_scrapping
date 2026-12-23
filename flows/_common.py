@@ -142,7 +142,10 @@ def crawl_and_publish(
         load_line = "- **Supabase load:** skipped\n"
     else:
         load_line = (
-            f"- **Supabase load:** {load_summary['stores_upserted']} stores, "
+            f"- **Supabase load:** {load_summary['states_upserted']} states, "
+            f"{load_summary['cities_upserted']} cities, "
+            f"{load_summary['stores_upserted']} stores, "
+            f"{load_summary['store_locations_upserted']} store locations, "
             f"{load_summary['flyers_upserted']} flyers, "
             f"{load_summary['flyer_stores_upserted']} flyer/store links upserted "
             f"({load_summary['items_skipped']} items skipped)\n"

@@ -3,6 +3,10 @@
 The raw JSON Lines feeds keep ``pages`` in S3. Rows produced here intentionally
 never contain any page/media data; flyers only record the S3 key of the feed
 they were last seen in so a later AI step can process the pages separately.
+
+Store addresses and coordinates live in ``store_locations`` rows keyed by the
+store's ``source_key`` until the loader resolves database ids. City/state
+lookup rows are normalized into ``cities`` and ``states``.
 """
 
 from __future__ import annotations
@@ -10,14 +14,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-STORE_HASH_FIELDS = (
-    "name",
+LOCATION_HASH_FIELDS = (
     "address_line_1",
     "address_line_2",
     "number",
@@ -26,6 +30,7 @@ STORE_HASH_FIELDS = (
     "state",
     "zip_code",
 )
+STORE_HASH_FIELDS = ("name", *LOCATION_HASH_FIELDS)
 
 TRUE_STRINGS = {"1", "true", "t", "yes", "y"}
 FALSE_STRINGS = {"0", "false", "f", "no", "n"}
@@ -40,6 +45,9 @@ class SkippedItem:
 @dataclass
 class TransformResult:
     stores: list[dict[str, Any]] = field(default_factory=list)
+    store_locations: list[dict[str, Any]] = field(default_factory=list)
+    states: list[dict[str, Any]] = field(default_factory=list)
+    cities: list[dict[str, Any]] = field(default_factory=list)
     flyers: list[dict[str, Any]] = field(default_factory=list)
     flyer_stores: list[dict[str, str]] = field(default_factory=list)
     items_read: int = 0
@@ -115,6 +123,15 @@ def normalize_date(value: Any) -> str | None:
     return parsed.date().isoformat()
 
 
+def normalize_city_key(value: str) -> str:
+    """Normalize a city name for cross-source deduplication."""
+    decomposed = unicodedata.normalize("NFKD", value)
+    without_marks = "".join(
+        character for character in decomposed if not unicodedata.combining(character)
+    )
+    return " ".join(without_marks.casefold().split())
+
+
 def _canonical(value: str | None) -> str:
     if not value:
         return ""
@@ -150,7 +167,16 @@ def read_feed(path: Path) -> list[dict[str, Any]]:
 
 def _normalize_store(
     source: str, raw_store: Any, reasons: list[str]
-) -> tuple[str, dict[str, Any]] | None:
+) -> (
+    tuple[
+        str,
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+    ]
+    | None
+):
     if not isinstance(raw_store, dict):
         reasons.append("missing store")
         return None
@@ -173,6 +199,9 @@ def _normalize_store(
         "is_closed": normalize_bool(raw_store.get("is_closed")),
         "has_delivery": normalize_bool(raw_store.get("has_delivery")),
         "has_pickup": normalize_bool(raw_store.get("has_pickup")),
+    }
+
+    address_values = {
         "address_line_1": normalize_text(address.get("address_line_1")),
         "address_line_2": normalize_text(address.get("address_line_2")),
         "number": normalize_text(address.get("number")),
@@ -180,21 +209,20 @@ def _normalize_store(
         "city": normalize_text(address.get("city")),
         "state": normalize_text(address.get("state")),
         "zip_code": normalize_text(address.get("zip_code")),
-        "latitude": normalize_float(address.get("latitude")),
-        "longitude": normalize_float(address.get("longitude")),
     }
-    if row["state"] and len(row["state"]) == 2:
-        row["state"] = row["state"].upper()
+    if address_values["state"] and len(address_values["state"]) == 2:
+        address_values["state"] = address_values["state"].upper()
 
     if row["code"]:
         source_key = f"code:{row['code']}"
     elif row["slug"]:
         source_key = f"slug:{row['slug']}"
     else:
+        hash_values = {**row, **address_values}
         parts = [
-            _canonical(row[field])
+            _canonical(hash_values[field])
             for field in STORE_HASH_FIELDS
-            if _canonical(row[field])
+            if _canonical(hash_values[field])
         ]
         if not parts:
             reasons.append("missing store identity")
@@ -202,7 +230,36 @@ def _normalize_store(
         source_key = f"hash:{_hash(*parts)}"
 
     row["source_key"] = source_key
-    return source_key, row
+
+    state = address_values["state"]
+    state_code = state if state and len(state) == 2 else None
+    city = address_values["city"]
+    city_key = normalize_city_key(city) if city and state_code else ""
+    city_normalized_name = city_key or None
+
+    location_row: dict[str, Any] = {
+        "store_source_key": source_key,
+        "address_line_1": address_values["address_line_1"],
+        "address_line_2": address_values["address_line_2"],
+        "number": address_values["number"],
+        "district": address_values["district"],
+        "state_code": state_code,
+        "city_normalized_name": city_normalized_name,
+        "zip_code": address_values["zip_code"],
+        "latitude": normalize_float(address.get("latitude")),
+        "longitude": normalize_float(address.get("longitude")),
+    }
+    state_row = {"code": state_code} if state_code else None
+    city_row = (
+        {
+            "state_code": state_code,
+            "name": city,
+            "normalized_name": city_normalized_name,
+        }
+        if state_code and city and city_normalized_name
+        else None
+    )
+    return source_key, row, location_row, state_row, city_row
 
 
 def _normalize_flyer(
@@ -251,8 +308,11 @@ def transform_items(
     source: str,
     feed_key: str,
 ) -> TransformResult:
-    """Collapse scraped items into deduplicated store, flyer, and link rows."""
+    """Collapse scraped items into deduplicated store, location, and flyer rows."""
     stores: dict[str, dict[str, Any]] = {}
+    store_locations: dict[str, dict[str, Any]] = {}
+    states: dict[str, dict[str, Any]] = {}
+    cities: dict[tuple[str, str], dict[str, Any]] = {}
     flyers: dict[str, dict[str, Any]] = {}
     links: dict[tuple[str, str], dict[str, str]] = {}
     skipped: list[SkippedItem] = []
@@ -275,9 +335,16 @@ def transform_items(
             )
             continue
 
-        store_key, store_row = store
+        store_key, store_row, location_row, state_row, city_row = store
         flyer_key, flyer_row = flyer
         stores[store_key] = store_row
+        store_locations[store_key] = location_row
+        if state_row is not None:
+            states.setdefault(state_row["code"], state_row)
+        if city_row is not None:
+            cities.setdefault(
+                (city_row["state_code"], city_row["normalized_name"]), city_row
+            )
         flyers[flyer_key] = flyer_row
         links[(flyer_key, store_key)] = {
             "flyer_source_key": flyer_key,
@@ -286,6 +353,9 @@ def transform_items(
 
     return TransformResult(
         stores=list(stores.values()),
+        store_locations=list(store_locations.values()),
+        states=list(states.values()),
+        cities=list(cities.values()),
         flyers=list(flyers.values()),
         flyer_stores=list(links.values()),
         items_read=items_read,

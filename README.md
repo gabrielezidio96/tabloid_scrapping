@@ -2,8 +2,9 @@
 
 Prefect deployments for the tabloid spiders. The flows run the Tenda Atacado
 and Spani Atacadista Scrapy spiders, upload each raw JSON Lines feed to S3,
-and then transform the feed and upsert stores, flyers, and flyer/store links
-into Supabase. The repository is structured so more flows can be added under
+and then transform the feed and upsert states, cities, stores, store
+locations, flyers, and flyer/store links into Supabase. The repository is
+structured so more flows can be added under
 `flows/` and registered from the same `prefect.yaml`.
 
 Flyer `pages` are intentionally not loaded into Supabase. The raw feed in S3
@@ -26,9 +27,10 @@ local checkout of the code.
 - `flows/load.py` — `tabloid-load` flow that loads the newest non-empty `.jsonl`
   feed under a spider's S3 prefix, or an explicit `feed_key`, without
   re-crawling. Used for manual reruns and backfills.
-- `flows/_transform.py` — pure transform from scraped items to `stores`,
-  `flyers`, and `flyer_stores` rows. Deterministic keys, date/type
-  normalization, `pages` never copied, skipped-item reporting.
+- `flows/_transform.py` — pure transform from scraped items to `states`,
+  `cities`, `stores`, `store_locations`, `flyers`, and `flyer_stores` rows.
+  Deterministic keys, date/type normalization, `pages` never copied,
+  skipped-item reporting.
 - `flows/_supabase.py` — PostgREST upserts over `httpx` and credentials loading
   from the `secret_key`.
 - `flows/_ingest.py` — shared transform/upsert tasks and load artifacts.
@@ -41,8 +43,8 @@ local checkout of the code.
   spider only needs a new schedule entry or an ad-hoc run. The `tabloid-load`
   deployment exposes `flows/load.py:load` for the same spider names without a
   schedule.
-- `supabase/migrations/20261223000000_tabloid_pipeline.sql` — tables,
-  constraints, indexes, and RLS enablement for the Supabase schema.
+- `supabase/migrations/` — initial schema (tables, constraints, indexes, RLS)
+  and the follow-up backfill/drop migration for legacy inline store locations.
 - `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
 - `tests/` — pytest coverage for the transform, Supabase row mapping/upserts,
   and feed-key helpers.
@@ -101,22 +103,38 @@ The uploaded key is `<prefix>/<flow-run-id>.jsonl`.
 
 ## One-time setup: Supabase schema and secret block
 
-Apply `supabase/migrations/20261223000000_tabloid_pipeline.sql` to the Supabase
-project (for example with `supabase db push`, or paste it into the SQL editor).
-It creates:
+Apply the SQL files in `supabase/migrations/` in order to the Supabase project
+(for example with `supabase db push`, or paste them into the SQL editor). The
+initial migration creates the normalized schema below. The follow-up
+`20261223000001_split_store_locations.sql` backfills `cities` and
+`store_locations` from legacy inline address columns on `stores` and then drops
+those columns (a no-op on fresh databases), and
+`20261223000002_drop_seen_timestamps.sql` removes any legacy first/last seen
+tracking columns.
 
+The schema includes:
+
+- `states` — the 27 Brazilian state codes and names, seeded by the migration.
+  Store/scraper state abbreviations are normalized to these codes.
+- `cities` — one row per `(state_code, normalized_name)` shared across sources,
+  with a display `name` and an accent/case/whitespace-normalized lookup key.
 - `stores` — one row per physical store per source (`source`, `source_key`
-  unique), with address columns inline and `first_seen_at` / `last_seen_at`.
+  unique), with contact, hours, and service flags. Address columns are not
+  stored here.
+- `store_locations` — one current location per store (`store_id` unique FK),
+  with address lines, number, district, zip code, latitude, longitude,
+  `city_id` and `state_code` references. A later load overwrites an existing
+  address when the store's location changes.
 - `flyers` — one row per shared flyer campaign (`source`, `source_key` unique,
   nullable `external_id`, `title`, `start_date`, `end_date`,
   `source_feed_key`). No page URLs are stored.
 - `flyer_stores` — composite-PK join table recording which stores carry which
   flyer.
 
-RLS is enabled with no public policies; writes use a Supabase secret API key
-(`sb_secret_...`, or a legacy `service_role` JWT), which bypasses RLS.
-Future AI-derived `posts` will reference `flyers(id)` (one product per post);
-that table is not part of this pipeline yet.
+RLS is enabled on all six tables with no public policies; writes use a Supabase
+secret API key (`sb_secret_...`, or a legacy `service_role` JWT), which bypasses
+RLS. Future AI-derived `posts` will reference `flyers(id)` (one product per
+post); that table is not part of this pipeline yet.
 
 Create a Prefect Secret block named `tabloid-supabase` (override with
 `TABLOID_SUPABASE_BLOCK`) holding the project URL and secret key:
@@ -141,15 +159,23 @@ repo.
   automatically; pass `load_to_supabase=False` to skip. A failed load fails
   the crawl run only after the raw feed is already in S3; reload it with
   `tabloid-load`.
-- Rows are deduplicated within the feed and upserted idempotently: `stores` on
-  `(source, source_key)`, `flyers` on `(source, source_key)`, `flyer_stores`
-  on `(flyer_id, store_id)`. `first_seen_at` is set on insert; `last_seen_at`
-  and the flyer's `source_feed_key` are refreshed on every sighting.
+- Rows are deduplicated within the feed and upserted idempotently in dependency
+  order: `states` on `code`, `cities` on `(state_code, normalized_name)`,
+  `stores` on `(source, source_key)`, `store_locations` on `store_id`,
+  `flyers` on `(source, source_key)`, and `flyer_stores` on
+  `(flyer_id, store_id)`. The flyer's `source_feed_key` is refreshed on every
+  sighting.
 - Keys: stores prefer `code:<code>`, then `slug:<slug>`, then
   `hash:<sha256 of name/address>`; flyers use `id:<external_id>` when the
   source provides one (Tenda flyer id), otherwise
   `hash:<sha256 of source/title/start_date/end_date>`. Spani dates are
   normalized to the local date (no UTC shift).
+- Locations are split from stores: each valid store gets one `store_locations`
+  row with its address fields and coordinates. States are uppercased 2-letter
+  codes; city names are matched by an accent-stripped, casefolded, whitespace-
+  collapsed key. A city row is only created when both state and city are
+  present. Stores without an address still get an empty location row, matching
+  the previous overwrite behavior.
 - `pages` is stripped: no page/media column or URL is sent to Supabase. The
   raw JSONL in S3 keeps `pages`, and `flyers.source_feed_key` points the
   future AI step at that feed.
@@ -174,13 +200,14 @@ Each crawl run publishes two artifacts, and each load publishes a load
 summary, all keyed by spider name:
 
 - `<spider>-extraction-summary` — markdown summary with item count, local path,
-  the `s3://` URI of the uploaded feed, and Supabase load counts (or that the
-  load was skipped).
+  the `s3://` URI of the uploaded feed, and Supabase load counts (states,
+  cities, stores, store locations, flyers, links, or that the load was skipped).
 - `<spider>-extraction-preview` — table with the first 20 extracted items,
   showing dates, title, store, city, state, page count, and page media kinds
   (e.g. `2 images`, `1 pdf`, `1 image + 1 pdf`).
 - `<spider>-load-summary` — markdown summary of the feed key, items read and
-  skipped, and stores/flyers/links upserted into Supabase.
+  skipped, and states/cities/stores/store locations/flyers/links upserted into
+  Supabase.
 
 Every item stores its flyer as an ordered `pages` list of
 `{"order", "kind", "url"}` entries, where `kind` is `image` or `pdf`, so a
