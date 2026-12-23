@@ -1,78 +1,67 @@
 from __future__ import annotations
 
-import copy
+import json
 from datetime import UTC, datetime
 
+import httpx
 import pytest
 
-from flows._supabase import parse_credentials, upsert_transformed
+from flows._supabase import (
+    SupabaseRestClient,
+    SupabaseRestError,
+    build_auth_headers,
+    parse_credentials,
+    upsert_transformed,
+)
 from flows._transform import TransformResult, transform_items
 
-
-class FakeResponse:
-    def __init__(self, data):
-        self.data = data
+BASE_URL = "https://abc.supabase.co"
+SECRET_KEY = "sb_secret_test_key"
 
 
-class FakeRequestBuilder:
-    def __init__(self, client, table, rows, on_conflict):
-        self.client = client
-        self.table = table
-        self.rows = rows
-        self.on_conflict = on_conflict
-        self.returning = None
+def _make_client(handler, *, key: str = SECRET_KEY) -> SupabaseRestClient:
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    return SupabaseRestClient(BASE_URL, key, http_client=http_client)
 
-    def select(self, columns):
-        self.returning = columns
-        return self
 
-    def execute(self):
-        self.client.calls.append(
+def _recording_handler(calls: list[dict]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        rows = json.loads(request.content)
+        table = request.url.path.removeprefix("/rest/v1/")
+        calls.append(
             {
-                "table": self.table,
-                "rows": copy.deepcopy(self.rows),
-                "on_conflict": self.on_conflict,
-                "returning": self.returning,
+                "table": table,
+                "on_conflict": request.url.params.get("on_conflict"),
+                "select": request.url.params.get("select"),
+                "headers": dict(request.headers),
+                "rows": rows,
             }
         )
-        if self.table in {"stores", "flyers"}:
-            prefix = "store" if self.table == "stores" else "flyer"
-            return FakeResponse(
-                [
+        if table in {"stores", "flyers"}:
+            prefix = "store" if table == "stores" else "flyer"
+            return httpx.Response(
+                201,
+                json=[
                     {
                         "id": f"{prefix}:{row['source_key']}",
                         "source_key": row["source_key"],
                     }
-                    for row in self.rows
-                ]
+                    for row in rows
+                ],
             )
-        return FakeResponse([])
+        return httpx.Response(201)
+
+    return handler
 
 
-class FakeTable:
-    def __init__(self, client, name):
-        self.client = client
-        self.name = name
-
-    def upsert(self, rows, on_conflict=""):
-        return FakeRequestBuilder(self.client, self.name, rows, on_conflict)
-
-
-class FakeClient:
-    def __init__(self):
-        self.calls = []
-
-    def table(self, name):
-        return FakeTable(self, name)
-
-
-def test_upsert_transformed_orders_calls_and_maps_ids(tenda_item):
+def test_upsert_transformed_posts_rows_and_maps_ids(tenda_item):
     items = [
         tenda_item(code="CT62", name="Leme", street="Rua A"),
         tenda_item(code="CT59", name="Matão", street="Rua B"),
     ]
     result = transform_items(items, source="tenda", feed_key="tenda/run-1.jsonl")
-    client = FakeClient()
+    calls: list[dict] = []
+    client = _make_client(_recording_handler(calls))
     seen_at = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
 
     counts = upsert_transformed(result, client=client, seen_at=seen_at)
@@ -82,15 +71,21 @@ def test_upsert_transformed_orders_calls_and_maps_ids(tenda_item):
         "flyers_upserted": 1,
         "flyer_stores_upserted": 2,
     }
-    assert [call["table"] for call in client.calls] == [
+    assert [call["table"] for call in calls] == [
         "stores",
         "flyers",
         "flyer_stores",
     ]
 
-    stores_call, flyers_call, links_call = client.calls
+    stores_call, flyers_call, links_call = calls
     assert stores_call["on_conflict"] == "source,source_key"
-    assert stores_call["returning"] == "id,source_key"
+    assert stores_call["select"] == "id,source_key"
+    assert stores_call["headers"]["apikey"] == SECRET_KEY
+    assert "authorization" not in stores_call["headers"]
+    assert (
+        stores_call["headers"]["prefer"]
+        == "resolution=merge-duplicates,return=representation"
+    )
     assert {row["source_key"] for row in stores_call["rows"]} == {
         "code:CT62",
         "code:CT59",
@@ -102,7 +97,11 @@ def test_upsert_transformed_orders_calls_and_maps_ids(tenda_item):
         assert "pages" not in row
 
     assert flyers_call["on_conflict"] == "source,source_key"
-    assert flyers_call["returning"] == "id,source_key"
+    assert flyers_call["select"] == "id,source_key"
+    assert (
+        flyers_call["headers"]["prefer"]
+        == "resolution=merge-duplicates,return=representation"
+    )
     flyer_row = flyers_call["rows"][0]
     assert flyer_row["source_key"] == "id:3850"
     assert flyer_row["source_feed_key"] == "tenda/run-1.jsonl"
@@ -111,7 +110,11 @@ def test_upsert_transformed_orders_calls_and_maps_ids(tenda_item):
     assert "pages" not in flyer_row
 
     assert links_call["on_conflict"] == "flyer_id,store_id"
-    assert links_call["returning"] is None
+    assert links_call["select"] is None
+    assert (
+        links_call["headers"]["prefer"]
+        == "resolution=merge-duplicates,return=minimal"
+    )
     assert {
         (row["flyer_id"], row["store_id"]) for row in links_call["rows"]
     } == {
@@ -130,7 +133,8 @@ def test_upsert_transformed_chunks_rows_and_keeps_id_mapping(tenda_item, monkeyp
         tenda_item(code="CT59", name="Matão", street="Rua B"),
     ]
     result = transform_items(items, source="tenda", feed_key="tenda/run-1.jsonl")
-    client = FakeClient()
+    calls: list[dict] = []
+    client = _make_client(_recording_handler(calls))
 
     counts = upsert_transformed(result, client=client, seen_at="2026-12-23T10:00:00+00:00")
 
@@ -139,16 +143,14 @@ def test_upsert_transformed_chunks_rows_and_keeps_id_mapping(tenda_item, monkeyp
         "flyers_upserted": 1,
         "flyer_stores_upserted": 2,
     }
-    assert [call["table"] for call in client.calls] == [
+    assert [call["table"] for call in calls] == [
         "stores",
         "stores",
         "flyers",
         "flyer_stores",
         "flyer_stores",
     ]
-    link_rows = [
-        row for call in client.calls if call["table"] == "flyer_stores" for row in call["rows"]
-    ]
+    link_rows = [row for call in calls if call["table"] == "flyer_stores" for row in call["rows"]]
     assert {row["store_id"] for row in link_rows} == {
         "store:code:CT62",
         "store:code:CT59",
@@ -162,6 +164,46 @@ def test_upsert_transformed_empty_result_does_not_create_client():
         "flyers_upserted": 0,
         "flyer_stores_upserted": 0,
     }
+
+
+def test_upsert_transformed_raises_on_http_error(tenda_item):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text='{"message":"column does not exist"}')
+
+    client = _make_client(handler)
+    result = transform_items(
+        [tenda_item()], source="tenda", feed_key="tenda/run-1.jsonl"
+    )
+
+    with pytest.raises(SupabaseRestError, match="HTTP 400") as excinfo:
+        upsert_transformed(result, client=client, seen_at="2026-12-23T10:00:00+00:00")
+    assert "column does not exist" in str(excinfo.value)
+
+
+def test_upsert_transformed_raises_when_ids_are_missing(tenda_item):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, json=[])
+
+    client = _make_client(handler)
+    result = transform_items(
+        [tenda_item()], source="tenda", feed_key="tenda/run-1.jsonl"
+    )
+
+    with pytest.raises(SupabaseRestError, match="did not return ids"):
+        upsert_transformed(result, client=client, seen_at="2026-12-23T10:00:00+00:00")
+
+
+def test_auth_headers_for_secret_key_and_legacy_jwt():
+    new_headers = build_auth_headers("sb_secret_abc")
+    assert new_headers["apikey"] == "sb_secret_abc"
+    assert "Authorization" not in new_headers
+
+    legacy_headers = build_auth_headers("eyJhbGciOiJIUzI1NiJ9.payload.signature")
+    assert legacy_headers["apikey"] == "eyJhbGciOiJIUzI1NiJ9.payload.signature"
+    assert (
+        legacy_headers["Authorization"]
+        == "Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature"
+    )
 
 
 def test_parse_credentials():

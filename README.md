@@ -29,7 +29,8 @@ local checkout of the code.
 - `flows/_transform.py` — pure transform from scraped items to `stores`,
   `flyers`, and `flyer_stores` rows. Deterministic keys, date/type
   normalization, `pages` never copied, skipped-item reporting.
-- `flows/_supabase.py` — Supabase/PostgREST upserts and credentials loading.
+- `flows/_supabase.py` — PostgREST upserts over `httpx` and credentials loading
+  from the `secret_key`.
 - `flows/_ingest.py` — shared transform/upsert tasks and load artifacts.
 - `flows/_common.py` — shared crawl, S3 upload, artifact, and preview helpers.
 - `prefect.yaml` — the `tabloid-daily` deployment pointing at
@@ -45,8 +46,8 @@ local checkout of the code.
 - `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
 - `tests/` — pytest coverage for the transform, Supabase row mapping/upserts,
   and feed-key helpers.
-- `pyproject.toml` / `uv.lock` — uv-managed dependencies (`supabase` client,
-  dev `pytest`).
+- `pyproject.toml` / `uv.lock` — uv-managed dependencies (`httpx` for the
+  PostgREST calls since Prefect already depends on it, dev `pytest`).
 
 ## Local validation
 
@@ -112,21 +113,26 @@ It creates:
 - `flyer_stores` — composite-PK join table recording which stores carry which
   flyer.
 
-RLS is enabled with no public policies; writes use the service-role key.
+RLS is enabled with no public policies; writes use a Supabase secret API key
+(`sb_secret_...`, or a legacy `service_role` JWT), which bypasses RLS.
 Future AI-derived `posts` will reference `flyers(id)` (one product per post);
 that table is not part of this pipeline yet.
 
 Create a Prefect Secret block named `tabloid-supabase` (override with
-`TABLOID_SUPABASE_BLOCK`) holding the project URL and service-role key:
+`TABLOID_SUPABASE_BLOCK`) holding the project URL and secret key:
 
 ```bash
 uv run prefect block create secret
 ```
 
 Set the block value to an object such as
-`{"url": "https://<project-ref>.supabase.co", "secret_key": "<service-role-key>"}`
-(`service_role_key` is also accepted as the key field).
-Keep the service-role key only in the Prefect block, never in this repo.
+`{"url": "https://<project-ref>.supabase.co", "secret_key": "<sb_secret_key>"}`.
+`secret_key` accepts either the new `sb_secret_...` key or a legacy
+`service_role` JWT; the field aliases `service_role_key`, `key`, and
+`SUPABASE_SERVICE_ROLE_KEY` are also read. New secret keys are sent on the
+`apikey` header only (per Supabase's API key docs); legacy JWT keys also get
+`Authorization: Bearer`. Keep the key only in the Prefect block, never in this
+repo.
 
 ## Transform and load behavior
 
