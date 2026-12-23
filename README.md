@@ -23,9 +23,9 @@ local checkout of the code.
   `scrapy crawl <spider>`, writes a JSON Lines feed to
   `$TABLOID_DATA_DIR/<spider>/<flow-run-id>.jsonl`, uploads it to S3, loads the
   feed into Supabase, and publishes summary, preview, and load artifacts.
-- `flows/load.py` — `tabloid-load` flow that loads the newest `.jsonl` feed
-  under a spider's S3 prefix, or an explicit `feed_key`, without re-crawling.
-  Used for manual reruns and backfills.
+- `flows/load.py` — `tabloid-load` flow that loads the newest non-empty `.jsonl`
+  feed under a spider's S3 prefix, or an explicit `feed_key`, without
+  re-crawling. Used for manual reruns and backfills.
 - `flows/_transform.py` — pure transform from scraped items to `stores`,
   `flyers`, and `flyer_stores` rows. Deterministic keys, date/type
   normalization, `pages` never copied, skipped-item reporting.
@@ -161,7 +161,7 @@ repo.
 - Skipped items are counted and listed with line numbers and reasons in the
   load artifact. A malformed JSON line fails the transform.
 
-Run a load manually (newest feed per spider, or a specific S3 key):
+Run a load manually (newest non-empty feed per spider, or a specific S3 key):
 
 ```bash
 prefect deployment run 'tabloid-load' --param spider=tenda

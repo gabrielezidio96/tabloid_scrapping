@@ -3,7 +3,12 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from flows.load import _modified_sort_key, join_bucket_folder, strip_bucket_folder
+from flows.load import (
+    _is_empty_object,
+    _modified_sort_key,
+    join_bucket_folder,
+    strip_bucket_folder,
+)
 
 
 def test_bucket_folder_helpers_round_trip():
@@ -28,3 +33,10 @@ def test_modified_sort_key_orders_datetimes():
     assert _modified_sort_key({"LastModified": "2026-12-23T07:30:00Z"}) > _modified_sort_key(
         {"LastModified": "2026-12-23T07:00:00Z"}
     )
+
+
+def test_is_empty_object_skips_zero_byte_feeds():
+    assert _is_empty_object({"Size": 0}) is True
+    assert _is_empty_object({"Size": "0"}) is True
+    assert _is_empty_object({"Size": 42}) is False
+    assert _is_empty_object({}) is False

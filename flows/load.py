@@ -56,6 +56,16 @@ def _modified_sort_key(obj: dict[str, Any]) -> float:
     return 0.0
 
 
+def _is_empty_object(obj: dict[str, Any]) -> bool:
+    size = obj.get("Size")
+    if size is None:
+        return False
+    try:
+        return int(size) <= 0
+    except (TypeError, ValueError):
+        return False
+
+
 @task
 def find_latest_feed(spider: str, s3_prefix: str | None = None) -> str:
     """Find the most recently modified JSONL feed under the spider's S3 prefix."""
@@ -73,11 +83,14 @@ def find_latest_feed(spider: str, s3_prefix: str | None = None) -> str:
         name = relative_key[len(prefix) + 1 :]
         if not name or "/" in name or not name.endswith(".jsonl"):
             continue
+        if _is_empty_object(obj):
+            continue
         candidates.append(obj)
 
     if not candidates:
         raise FileNotFoundError(
-            f"No .jsonl feeds found under s3 prefix {prefix!r} in block {S3_BLOCK_NAME!r}."
+            f"No non-empty .jsonl feeds found under s3 prefix {prefix!r} "
+            f"in block {S3_BLOCK_NAME!r}."
         )
 
     latest = max(candidates, key=_modified_sort_key)
