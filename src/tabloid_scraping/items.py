@@ -13,6 +13,7 @@ class TabloidItem(scrapy.Item):
 
     start_date = scrapy.Field(output_processor=TakeFirst())
     end_date = scrapy.Field(output_processor=TakeFirst())
+    external_id = scrapy.Field(output_processor=TakeFirst())
     title = scrapy.Field(output_processor=TakeFirst())
     pages = scrapy.Field()
     store = scrapy.Field(output_processor=TakeFirst())

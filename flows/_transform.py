@@ -1,0 +1,303 @@
+"""Pure transforms from scraped tabloid items to Supabase row payloads.
+
+The raw JSON Lines feeds keep ``pages`` in S3. Rows produced here intentionally
+never contain any page/media data; flyers only record the S3 key of the feed
+they were last seen in so a later AI step can process the pages separately.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+STORE_HASH_FIELDS = (
+    "name",
+    "address_line_1",
+    "address_line_2",
+    "number",
+    "district",
+    "city",
+    "state",
+    "zip_code",
+)
+
+TRUE_STRINGS = {"1", "true", "t", "yes", "y"}
+FALSE_STRINGS = {"0", "false", "f", "no", "n"}
+
+
+@dataclass
+class SkippedItem:
+    line: int
+    reasons: list[str]
+
+
+@dataclass
+class TransformResult:
+    stores: list[dict[str, Any]] = field(default_factory=list)
+    flyers: list[dict[str, Any]] = field(default_factory=list)
+    flyer_stores: list[dict[str, str]] = field(default_factory=list)
+    items_read: int = 0
+    skipped: list[SkippedItem] = field(default_factory=list)
+
+    @property
+    def items_skipped(self) -> int:
+        return len(self.skipped)
+
+
+def normalize_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return None
+
+
+def normalize_bool(value: Any) -> bool | None:
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    if isinstance(value, str):
+        lowered = value.strip().casefold()
+        if lowered in TRUE_STRINGS:
+            return True
+        if lowered in FALSE_STRINGS:
+            return False
+    return None
+
+
+def normalize_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = normalize_text(value)
+        if text is None:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    return number if math.isfinite(number) else None
+
+
+def normalize_date(value: Any) -> str | None:
+    """Return ``YYYY-MM-DD`` in the date's own offset (no UTC conversion)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = normalize_text(value)
+    if text is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.date().isoformat()
+
+
+def _canonical(value: str | None) -> str:
+    if not value:
+        return ""
+    return " ".join(value.casefold().split())
+
+
+def _hash(*parts: str) -> str:
+    digest = hashlib.sha256("\x1f".join(parts).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def read_feed(path: Path) -> list[dict[str, Any]]:
+    """Load a JSON Lines feed; malformed lines are fatal (corrupt feed)."""
+    items: list[dict[str, Any]] = []
+    with path.open(encoding="utf-8") as handle:
+        for line_number, raw_line in enumerate(handle, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Malformed JSON on line {line_number} of {path}: {exc}"
+                ) from exc
+            if not isinstance(item, dict):
+                raise TypeError(
+                    f"Expected a JSON object on line {line_number} of {path}"
+                )
+            items.append(item)
+    return items
+
+
+def _normalize_store(
+    source: str, raw_store: Any, reasons: list[str]
+) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(raw_store, dict):
+        reasons.append("missing store")
+        return None
+    raw_address = raw_store.get("address")
+    address = raw_address if isinstance(raw_address, dict) else {}
+
+    row: dict[str, Any] = {
+        "source": source,
+        "name": normalize_text(raw_store.get("name")),
+        "code": normalize_text(raw_store.get("code")),
+        "slug": normalize_text(raw_store.get("slug")),
+        "email": normalize_text(raw_store.get("email")),
+        "telephone_1": normalize_text(raw_store.get("telephone_1")),
+        "telephone_2": normalize_text(raw_store.get("telephone_2")),
+        "whatsapp": normalize_text(raw_store.get("whatsapp")),
+        "hours_week": normalize_text(raw_store.get("hours_week")),
+        "hours_saturday": normalize_text(raw_store.get("hours_saturday")),
+        "hours_sunday": normalize_text(raw_store.get("hours_sunday")),
+        "hours_holiday": normalize_text(raw_store.get("hours_holiday")),
+        "is_closed": normalize_bool(raw_store.get("is_closed")),
+        "has_delivery": normalize_bool(raw_store.get("has_delivery")),
+        "has_pickup": normalize_bool(raw_store.get("has_pickup")),
+        "address_line_1": normalize_text(address.get("address_line_1")),
+        "address_line_2": normalize_text(address.get("address_line_2")),
+        "number": normalize_text(address.get("number")),
+        "district": normalize_text(address.get("district")),
+        "city": normalize_text(address.get("city")),
+        "state": normalize_text(address.get("state")),
+        "zip_code": normalize_text(address.get("zip_code")),
+        "latitude": normalize_float(address.get("latitude")),
+        "longitude": normalize_float(address.get("longitude")),
+    }
+    if row["state"] and len(row["state"]) == 2:
+        row["state"] = row["state"].upper()
+
+    if row["code"]:
+        source_key = f"code:{row['code']}"
+    elif row["slug"]:
+        source_key = f"slug:{row['slug']}"
+    else:
+        parts = [
+            _canonical(row[field])
+            for field in STORE_HASH_FIELDS
+            if _canonical(row[field])
+        ]
+        if not parts:
+            reasons.append("missing store identity")
+            return None
+        source_key = f"hash:{_hash(*parts)}"
+
+    row["source_key"] = source_key
+    return source_key, row
+
+
+def _normalize_flyer(
+    source: str,
+    raw_item: dict[str, Any],
+    feed_key: str,
+    reasons: list[str],
+) -> tuple[str, dict[str, Any]] | None:
+    external_id = normalize_text(raw_item.get("external_id"))
+    title = normalize_text(raw_item.get("title"))
+    start_date = normalize_date(raw_item.get("start_date"))
+    end_date = normalize_date(raw_item.get("end_date"))
+
+    if start_date is None:
+        reasons.append("missing or invalid start_date")
+    if end_date is None:
+        reasons.append("missing or invalid end_date")
+    if start_date is None or end_date is None:
+        return None
+
+    if external_id:
+        source_key = f"id:{external_id}"
+    else:
+        source_key = "hash:" + _hash(
+            _canonical(source),
+            _canonical(title),
+            start_date,
+            end_date,
+        )
+
+    row: dict[str, Any] = {
+        "source": source,
+        "source_key": source_key,
+        "external_id": external_id,
+        "title": title,
+        "start_date": start_date,
+        "end_date": end_date,
+        "source_feed_key": feed_key,
+    }
+    return source_key, row
+
+
+def transform_items(
+    items: Iterable[dict[str, Any]],
+    *,
+    source: str,
+    feed_key: str,
+) -> TransformResult:
+    """Collapse scraped items into deduplicated store, flyer, and link rows."""
+    stores: dict[str, dict[str, Any]] = {}
+    flyers: dict[str, dict[str, Any]] = {}
+    links: dict[tuple[str, str], dict[str, str]] = {}
+    skipped: list[SkippedItem] = []
+    items_read = 0
+
+    for line, item in enumerate(items, start=1):
+        items_read += 1
+        if not isinstance(item, dict):
+            skipped.append(SkippedItem(line=line, reasons=["item is not an object"]))
+            continue
+
+        store_reasons: list[str] = []
+        flyer_reasons: list[str] = []
+        store = _normalize_store(source, item.get("store"), store_reasons)
+        flyer = _normalize_flyer(source, item, feed_key, flyer_reasons)
+
+        if store is None or flyer is None:
+            skipped.append(
+                SkippedItem(line=line, reasons=store_reasons + flyer_reasons)
+            )
+            continue
+
+        store_key, store_row = store
+        flyer_key, flyer_row = flyer
+        stores[store_key] = store_row
+        flyers[flyer_key] = flyer_row
+        links[(flyer_key, store_key)] = {
+            "flyer_source_key": flyer_key,
+            "store_source_key": store_key,
+        }
+
+    return TransformResult(
+        stores=list(stores.values()),
+        flyers=list(flyers.values()),
+        flyer_stores=list(links.values()),
+        items_read=items_read,
+        skipped=skipped,
+    )
+
+
+def transform_feed(
+    path: Path | str,
+    *,
+    source: str,
+    feed_key: str,
+) -> TransformResult:
+    """Read a JSON Lines feed and transform it."""
+    return transform_items(read_feed(Path(path)), source=source, feed_key=feed_key)

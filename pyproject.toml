@@ -8,7 +8,17 @@ dependencies = [
     "prefect[github]==3.9.8",
     "prefect-aws>=0.5,<1",
     "Scrapy>=2.11,<3",
+    "supabase>=2,<3",
 ]
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

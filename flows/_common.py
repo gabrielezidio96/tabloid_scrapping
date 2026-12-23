@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,10 +15,19 @@ from prefect.artifacts import create_markdown_artifact, create_table_artifact
 from prefect.runtime import flow_run
 from prefect_aws.s3 import S3Bucket
 
+from flows._ingest import ingest_feed
+
 DATA_DIRECTORY = Path(os.environ.get("TABLOID_DATA_DIR", "/opt/tabloid/data"))
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 S3_BLOCK_NAME = os.environ.get("TABLOID_S3_BLOCK", "tabloid-s3-bucket")
 PREVIEW_ITEM_LIMIT = 20
+SPIDER_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def validate_spider_name(spider: str) -> str:
+    if not isinstance(spider, str) or not SPIDER_NAME_PATTERN.fullmatch(spider):
+        raise ValueError(f"Invalid spider name: {spider!r}")
+    return spider
 
 
 def preview_row(item: dict[str, Any]) -> dict[str, object]:
@@ -63,22 +73,23 @@ def load_preview(path: Path, limit: int = PREVIEW_ITEM_LIMIT) -> list[dict[str, 
 
 
 @task
-def upload_feed_to_s3(path: Path, key: str) -> str:
-    """Upload the JSON Lines feed and return its ``s3://`` URI."""
+def upload_feed_to_s3(path: Path, key: str) -> tuple[str, str]:
+    """Upload the JSON Lines feed and return its ``s3://`` URI and S3 key."""
     logger = get_run_logger()
     s3_bucket = S3Bucket.load(S3_BLOCK_NAME)
     uploaded_key = s3_bucket.upload_from_path(path, key)
     s3_uri = f"s3://{s3_bucket.bucket_name}/{uploaded_key}"
     logger.info("Uploaded %s to %s", path, s3_uri)
-    return s3_uri
+    return s3_uri, uploaded_key
 
 
 def crawl_and_publish(
     *,
     spider_name: str,
     s3_prefix: str,
+    load_to_supabase: bool = True,
 ) -> dict[str, object]:
-    """Run a spider, upload its feed to S3, and publish Prefect artifacts."""
+    """Run a spider, upload its feed to S3, load it into Supabase, and publish artifacts."""
     logger = get_run_logger()
     display_name = spider_name.capitalize()
 
@@ -113,7 +124,11 @@ def crawl_and_publish(
     item_count = sum(1 for _ in output_path.open(encoding="utf-8")) if output_path.exists() else 0
     logger.info("Scraped %s items into %s", item_count, output_path)
 
-    s3_uri = upload_feed_to_s3(output_path, f"{s3_prefix}/{flow_run.id}.jsonl")
+    s3_uri, uploaded_key = upload_feed_to_s3(output_path, f"{s3_prefix}/{flow_run.id}.jsonl")
+
+    load_summary: dict[str, Any] | None = None
+    if load_to_supabase:
+        load_summary = ingest_feed(output_path, spider=spider_name, feed_key=uploaded_key)
 
     preview_rows = load_preview(output_path)
     if preview_rows:
@@ -123,6 +138,16 @@ def crawl_and_publish(
             description=f"First {len(preview_rows)} of {item_count} extracted {display_name} items.",
         )
 
+    if load_summary is None:
+        load_line = "- **Supabase load:** skipped\n"
+    else:
+        load_line = (
+            f"- **Supabase load:** {load_summary['stores_upserted']} stores, "
+            f"{load_summary['flyers_upserted']} flyers, "
+            f"{load_summary['flyer_stores_upserted']} flyer/store links upserted "
+            f"({load_summary['items_skipped']} items skipped)\n"
+        )
+
     create_markdown_artifact(
         markdown=(
             f"# {display_name} extraction\n\n"
@@ -130,10 +155,16 @@ def crawl_and_publish(
             f"- **Items extracted:** {item_count}\n"
             f"- **Local feed:** `{output_path}`\n"
             f"- **S3 object:** `{s3_uri}`\n"
+            f"{load_line}"
             f"- **Preview rows:** {len(preview_rows)} of {item_count}\n"
         ),
         key=f"{spider_name}-extraction-summary",
         description=f"Summary of the {display_name} crawl and where the full feed was stored.",
     )
 
-    return {"items": item_count, "path": str(output_path), "s3_uri": s3_uri}
+    return {
+        "items": item_count,
+        "path": str(output_path),
+        "s3_uri": s3_uri,
+        "load": load_summary,
+    }

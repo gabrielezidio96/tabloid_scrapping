@@ -34,3 +34,10 @@ deployments:
     tags:
       - tabloid
       - scrapy
+  - name: tabloid-load
+    entrypoint: flows/load.py:load
+    work_pool:
+      name: local-pool
+    tags:
+      - tabloid
+      - supabase

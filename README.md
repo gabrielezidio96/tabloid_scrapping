@@ -1,8 +1,14 @@
 # tabloid_scrapping
 
 Prefect deployments for the tabloid spiders. The flows run the Tenda Atacado
-and Spani Atacadista Scrapy spiders; the repository is structured so more flows
-can be added under `flows/` and registered from the same `prefect.yaml`.
+and Spani Atacadista Scrapy spiders, upload each raw JSON Lines feed to S3,
+and then transform the feed and upsert stores, flyers, and flyer/store links
+into Supabase. The repository is structured so more flows can be added under
+`flows/` and registered from the same `prefect.yaml`.
+
+Flyer `pages` are intentionally not loaded into Supabase. The raw feed in S3
+keeps them, and each flyer records the S3 key of the latest feed it appeared in
+so a future AI step can process the pages separately into posts and flyers.
 
 There is no Docker image or Compose stack. Deployment registration and the
 worker are plain `prefect` CLI commands run inside the
@@ -13,32 +19,51 @@ local checkout of the code.
 ## Layout
 
 - `flows/crawl.py` — generic `tabloid-crawl` flow parameterized by `spider`
-  (and optional `s3_prefix`); runs `scrapy crawl <spider>`, writes a JSON Lines
-  feed to `$TABLOID_DATA_DIR/<spider>/<flow-run-id>.jsonl`, uploads it to S3,
-  and publishes a summary artifact plus a preview table artifact.
+  (and optional `s3_prefix`, `load_to_supabase=True`); runs
+  `scrapy crawl <spider>`, writes a JSON Lines feed to
+  `$TABLOID_DATA_DIR/<spider>/<flow-run-id>.jsonl`, uploads it to S3, loads the
+  feed into Supabase, and publishes summary, preview, and load artifacts.
+- `flows/load.py` — `tabloid-load` flow that loads the newest `.jsonl` feed
+  under a spider's S3 prefix, or an explicit `feed_key`, without re-crawling.
+  Used for manual reruns and backfills.
+- `flows/_transform.py` — pure transform from scraped items to `stores`,
+  `flyers`, and `flyer_stores` rows. Deterministic keys, date/type
+  normalization, `pages` never copied, skipped-item reporting.
+- `flows/_supabase.py` — Supabase/PostgREST upserts and credentials loading.
+- `flows/_ingest.py` — shared transform/upsert tasks and load artifacts.
 - `flows/_common.py` — shared crawl, S3 upload, artifact, and preview helpers.
-- `prefect.yaml` — a single `tabloid-daily` deployment pointing at
+- `prefect.yaml` — the `tabloid-daily` deployment pointing at
   `flows/crawl.py:crawl` in `America/Sao_Paulo` on the existing `local-pool`
   process work pool. Its schedules pass different parameters: `spider: tenda`
   at `0 7 * * *` and `spider: spani` at `30 7 * * *`. Ad-hoc runs use
   `prefect deployment run 'tabloid-daily' --param spider=<name>`. A new
-  spider only needs a new schedule entry or an ad-hoc run.
+  spider only needs a new schedule entry or an ad-hoc run. The `tabloid-load`
+  deployment exposes `flows/load.py:load` for the same spider names without a
+  schedule.
+- `supabase/migrations/20261223000000_tabloid_pipeline.sql` — tables,
+  constraints, indexes, and RLS enablement for the Supabase schema.
 - `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
-- `pyproject.toml` / `uv.lock` — uv-managed dependencies.
+- `tests/` — pytest coverage for the transform, Supabase row mapping/upserts,
+  and feed-key helpers.
+- `pyproject.toml` / `uv.lock` — uv-managed dependencies (`supabase` client,
+  dev `pytest`).
 
 ## Local validation
 
 ```bash
 uv sync
+uv run pytest
 export TABLOID_DATA_DIR=./data
-uv run python -c "from flows.crawl import crawl; print(crawl('tenda'))"
-uv run python -c "from flows.crawl import crawl; print(crawl('spani'))"
+uv run python -c "from flows.crawl import crawl; print(crawl('tenda', load_to_supabase=False))"
+uv run python -c "from flows.crawl import crawl; print(crawl('spani', load_to_supabase=False))"
 ```
 
 `uv sync` creates `.venv` and installs the pinned dependencies from `uv.lock`.
 
 The flow uploads to S3, so local runs need the `tabloid-s3-bucket` block (or a
-`TABLOID_S3_BLOCK` override) to be reachable from the local Prefect API.
+`TABLOID_S3_BLOCK` override) to be reachable from the local Prefect API. Omit
+`load_to_supabase=False` to also upsert into Supabase; that additionally needs
+the `tabloid-supabase` secret block described below.
 
 ## One-time setup: GitHub credentials block
 
@@ -73,15 +98,83 @@ can be overridden with `TABLOID_S3_BLOCK`; the key prefix defaults to the
 spider name and can be overridden per run with the `s3_prefix` flow parameter.
 The uploaded key is `<prefix>/<flow-run-id>.jsonl`.
 
+## One-time setup: Supabase schema and secret block
+
+Apply `supabase/migrations/20261223000000_tabloid_pipeline.sql` to the Supabase
+project (for example with `supabase db push`, or paste it into the SQL editor).
+It creates:
+
+- `stores` — one row per physical store per source (`source`, `source_key`
+  unique), with address columns inline and `first_seen_at` / `last_seen_at`.
+- `flyers` — one row per shared flyer campaign (`source`, `source_key` unique,
+  nullable `external_id`, `title`, `start_date`, `end_date`,
+  `source_feed_key`). No page URLs are stored.
+- `flyer_stores` — composite-PK join table recording which stores carry which
+  flyer.
+
+RLS is enabled with no public policies; writes use the service-role key.
+Future AI-derived `posts` will reference `flyers(id)` (one product per post);
+that table is not part of this pipeline yet.
+
+Create a Prefect Secret block named `tabloid-supabase` (override with
+`TABLOID_SUPABASE_BLOCK`) holding the project URL and service-role key:
+
+```bash
+uv run prefect block create secret
+```
+
+Set the block value to an object such as
+`{"url": "https://<project-ref>.supabase.co", "secret_key": "<service-role-key>"}`
+(`service_role_key` is also accepted as the key field).
+Keep the service-role key only in the Prefect block, never in this repo.
+
+## Transform and load behavior
+
+- Both `tabloid-crawl` (after the S3 upload) and `tabloid-load` use
+  `flows/_transform.py` and `flows/_ingest.py`. Every crawl run loads
+  automatically; pass `load_to_supabase=False` to skip. A failed load fails
+  the crawl run only after the raw feed is already in S3; reload it with
+  `tabloid-load`.
+- Rows are deduplicated within the feed and upserted idempotently: `stores` on
+  `(source, source_key)`, `flyers` on `(source, source_key)`, `flyer_stores`
+  on `(flyer_id, store_id)`. `first_seen_at` is set on insert; `last_seen_at`
+  and the flyer's `source_feed_key` are refreshed on every sighting.
+- Keys: stores prefer `code:<code>`, then `slug:<slug>`, then
+  `hash:<sha256 of name/address>`; flyers use `id:<external_id>` when the
+  source provides one (Tenda flyer id), otherwise
+  `hash:<sha256 of source/title/start_date/end_date>`. Spani dates are
+  normalized to the local date (no UTC shift).
+- `pages` is stripped: no page/media column or URL is sent to Supabase. The
+  raw JSONL in S3 keeps `pages`, and `flyers.source_feed_key` points the
+  future AI step at that feed.
+- The Tenda spider now captures the flyer `id` (`external_id`), flyer `name`
+  (`title`), and branch `code`. Feeds produced before that change lack the id
+  and fall back to hash keys, so they will not reconcile with new id-keyed
+  rows; backfill only feeds created after the spider update. Spani has no
+  stable flyer id in its page data and always uses hash keys.
+- Skipped items are counted and listed with line numbers and reasons in the
+  load artifact. A malformed JSON line fails the transform.
+
+Run a load manually (newest feed per spider, or a specific S3 key):
+
+```bash
+prefect deployment run 'tabloid-load' --param spider=tenda
+prefect deployment run 'tabloid-load' --param spider=spani --param feed_key=spani/<crawl-run-id>.jsonl
+```
+
 ## Artifacts
 
-Each run publishes two artifacts to the Prefect UI, keyed by spider name:
+Each crawl run publishes two artifacts, and each load publishes a load
+summary, all keyed by spider name:
 
 - `<spider>-extraction-summary` — markdown summary with item count, local path,
-  and the `s3://` URI of the uploaded feed.
+  the `s3://` URI of the uploaded feed, and Supabase load counts (or that the
+  load was skipped).
 - `<spider>-extraction-preview` — table with the first 20 extracted items,
   showing dates, title, store, city, state, page count, and page media kinds
   (e.g. `2 images`, `1 pdf`, `1 image + 1 pdf`).
+- `<spider>-load-summary` — markdown summary of the feed key, items read and
+  skipped, and stores/flyers/links upserted into Supabase.
 
 Every item stores its flyer as an ordered `pages` list of
 `{"order", "kind", "url"}` entries, where `kind` is `image` or `pdf`, so a

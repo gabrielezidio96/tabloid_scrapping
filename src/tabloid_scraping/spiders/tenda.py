@@ -25,6 +25,8 @@ class TendaSpider(scrapy.Spider):
         payload = json.loads(response.body)
         for data in payload["data"]:
             tabloid_item = ItemLoader(item=TabloidItem())
+            tabloid_item.add_value("external_id", str(data["id"]))
+            tabloid_item.add_value("title", data.get("name"))
             tabloid_item.add_value("start_date", data["startDate"])
             tabloid_item.add_value("end_date", data["endDate"])
             tabloid_item.add_value(
@@ -42,6 +44,7 @@ class TendaSpider(scrapy.Spider):
             branch = data["branch"]
             store_item = ItemLoader(item=StoreItem())
             store_item.add_value("name", branch["name"])
+            store_item.add_value("code", branch["code"])
             store_item.add_value("email", branch["email"])
             store_item.add_value("whatsapp", branch["numberWhatsApp"])
             store_item.add_value("telephone_1", branch["phone"])
