@@ -141,6 +141,10 @@ and drops the old hours text columns plus `is_closed`, `has_delivery`, and
 `has_pickup`. `20261225000000_ai_extraction_posts.sql` adds the posts, prices,
 page cache, flyer extraction state, and the transactional
 `apply_flyer_extraction` function used by the AI flow.
+`20261226000000_posts_created_by_user.sql` adds `users` with a seeded `AI`
+user, adds the required `posts.created_by` author reference (backfilling
+existing posts to `AI`), and updates the RPC so every extracted post is
+attributed to `AI`.
 
 The schema includes:
 
@@ -161,10 +165,13 @@ The schema includes:
   `source_feed_key`). No page URLs are stored.
 - `flyer_stores` — composite-PK join table recording which stores carry which
   flyer.
+- `users` — post authors (`name` unique, `is_ai` flag with at most one AI user),
+  seeded with the `AI` author used by the extraction flow.
 - `posts` — one extracted product offer card per shared flyer (`flyer_id`,
-  page and position, title, optional brand, pack size/parsed quantity/unit,
-  offer-specific validity and conditions, and the visible evidence snippet).
-  Posts never reference a store.
+  `created_by` user reference required, page and position, title, optional
+  brand, pack size/parsed quantity/unit, offer-specific validity and conditions,
+  and the visible evidence snippet). Posts never reference a store. AI-extracted
+  posts are always attributed to the seeded `AI` user.
 - `post_prices` — every displayed price tier for a post, with the printed
   label, normalized kind (`regular`, `promotional`, `card`, `app`, `other`, or
   `unknown`), integer `amount_cents`, currency (`BRL`), price basis (`each`,
@@ -176,11 +183,12 @@ The schema includes:
 - `flyer_extractions` — the extractor version and ordered content hash of the
   posts currently applied to each flyer. This lets unchanged flyers skip the
   model and lets a model change reprocess current flyers once.
-- `apply_flyer_extraction(jsonb)` — replaces a flyer's posts/prices and updates
-  `flyer_extractions` in one transaction. A failure rolls the entire
-  replacement back, preserving the previously applied posts.
+- `apply_flyer_extraction(jsonb)` — replaces a flyer's posts/prices (attributed
+  to the `AI` user) and updates `flyer_extractions` in one transaction. A
+  failure rolls the entire replacement back, preserving the previously applied
+  posts.
 
-RLS is enabled on all ten tables with no public policies; writes use a Supabase
+RLS is enabled on all eleven tables with no public policies; writes use a Supabase
 secret API key (`sb_secret_...`, or a legacy `service_role` JWT), which bypasses
 RLS. The RPC's execute privilege is granted to `service_role` only.
 
