@@ -271,6 +271,30 @@ def _normalize_store(
     return source_key, row, location_row, state_row, city_row
 
 
+def flyer_source_key(
+    *,
+    source: str,
+    external_id: Any,
+    title: Any,
+    start_date: Any,
+    end_date: Any,
+) -> str | None:
+    """Return the stable shared-flyer key, or ``None`` when dates are invalid."""
+    normalized_external_id = normalize_text(external_id)
+    normalized_start = normalize_date(start_date)
+    normalized_end = normalize_date(end_date)
+    if normalized_start is None or normalized_end is None:
+        return None
+    if normalized_external_id:
+        return f"id:{normalized_external_id}"
+    return "hash:" + _hash(
+        _canonical(source),
+        _canonical(normalize_text(title)),
+        normalized_start,
+        normalized_end,
+    )
+
+
 def _normalize_flyer(
     source: str,
     raw_item: dict[str, Any],
@@ -289,15 +313,14 @@ def _normalize_flyer(
     if start_date is None or end_date is None:
         return None
 
-    if external_id:
-        source_key = f"id:{external_id}"
-    else:
-        source_key = "hash:" + _hash(
-            _canonical(source),
-            _canonical(title),
-            start_date,
-            end_date,
-        )
+    source_key = flyer_source_key(
+        source=source,
+        external_id=external_id,
+        title=title,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    assert source_key is not None
 
     row: dict[str, Any] = {
         "source": source,

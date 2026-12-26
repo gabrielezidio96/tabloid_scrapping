@@ -34,6 +34,25 @@ deployments:
     tags:
       - tabloid
       - scrapy
+  - name: tabloid-extract
+    entrypoint: flows/extract.py:extract
+    work_pool:
+      name: local-pool
+    schedules:
+      - cron: "0 8 * * *"
+        timezone: "America/Sao_Paulo"
+        active: true
+        parameters:
+          spider: tenda
+      - cron: "30 8 * * *"
+        timezone: "America/Sao_Paulo"
+        active: true
+        parameters:
+          spider: spani
+    tags:
+      - tabloid
+      - ai
+      - ollama
   - name: tabloid-load
     entrypoint: flows/load.py:load
     work_pool:

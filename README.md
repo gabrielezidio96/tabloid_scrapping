@@ -2,14 +2,17 @@
 
 Prefect deployments for the tabloid spiders. The flows run the Tenda Atacado
 and Spani Atacadista Scrapy spiders, upload each raw JSON Lines feed to S3,
-and then transform the feed and upsert states, cities, stores, store
-locations, flyers, and flyer/store links into Supabase. The repository is
-structured so more flows can be added under
-`flows/` and registered from the same `prefect.yaml`.
+transform the feed and upsert states, cities, stores, store locations, flyers,
+and flyer/store links into Supabase, and extract unique flyer pages with an AI
+vision model into product posts and price rows. The repository is structured
+so more flows can be added under `flows/` and registered from the same
+`prefect.yaml`.
 
 Flyer `pages` are intentionally not loaded into Supabase. The raw feed in S3
-keeps them, and each flyer records the S3 key of the latest feed it appeared in
-so a future AI step can process the pages separately into posts and flyers.
+keeps them, and each flyer records the S3 key of the latest feed it appeared in.
+The AI extraction flow reads the newest feed (or an explicit `feed_key`) from
+S3, deduplicates shared flyers and identical pages before calling the model,
+and stores the resulting posts and prices in Supabase.
 
 There is no Docker image or Compose stack. Deployment registration and the
 worker are plain `prefect` CLI commands run inside the
@@ -27,12 +30,26 @@ local checkout of the code.
 - `flows/load.py` — `tabloid-load` flow that loads the newest non-empty `.jsonl`
   feed under a spider's S3 prefix, or an explicit `feed_key`, without
   re-crawling. Used for manual reruns and backfills.
+- `flows/_candidates.py` — collapses feed items into unique shared-flyer
+  extraction candidates and flags conflicting page sets under one flyer key.
+- `flows/_media.py` — downloads page media, rasterizes multi-page PDFs, resizes
+  and normalizes images, and computes deterministic pixel content hashes.
+- `flows/_ai.py` — Prefect Variable/Secret resolution and the Ollama cloud
+  `/api/chat` JSON client with transient-error retries.
+- `flows/_extraction.py` — extraction prompt, JSON Schema, price/package
+  parsing, response validation, and the model-backed page extractor.
+- `flows/_extraction_store.py` — typed PostgREST access for page caches,
+  applied-flyer tracking, and the atomic post-application RPC payload.
+- `flows/_extract_engine.py` — cache-aware orchestration: unique flyers,
+  page reuse, per-flyer failure isolation, and transactional application.
+- `flows/extract.py` — `tabloid-extract` Prefect flow, scheduled after the
+  crawls; processes the newest feed or an explicit `feed_key`.
 - `flows/_transform.py` — pure transform from scraped items to `states`,
   `cities`, `stores`, `store_locations`, `flyers`, and `flyer_stores` rows.
   Deterministic keys, date/type normalization, `pages` never copied,
   skipped-item reporting.
-- `flows/_supabase.py` — PostgREST upserts over `httpx` and credentials loading
-  from the `secret_key`.
+- `flows/_supabase.py` — PostgREST select/upsert/RPC helpers over `httpx` and
+  credentials loading from the `secret_key`.
 - `flows/_ingest.py` — shared transform/upsert tasks and load artifacts.
 - `flows/_common.py` — shared crawl, S3 upload, artifact, and preview helpers.
 - `prefect.yaml` — the `tabloid-daily` deployment pointing at
@@ -42,15 +59,22 @@ local checkout of the code.
   `prefect deployment run 'tabloid-daily' --param spider=<name>`. A new
   spider only needs a new schedule entry or an ad-hoc run. The `tabloid-load`
   deployment exposes `flows/load.py:load` for the same spider names without a
-  schedule.
-- `supabase/migrations/` — initial schema (tables, constraints, indexes, RLS)
-  and follow-up migrations for legacy inline store locations, seen timestamps,
-  and split store hours/service flags.
+  schedule. The `tabloid-extract` deployment points at
+  `flows/extract.py:extract` and runs at `0 8 * * *` (Tenda) and `30 8 * * *`
+  (Spani), after the crawl schedules.
+- `supabase/migrations/` — initial schema (tables, constraints, indexes, RLS),
+  follow-up migrations for legacy inline store locations, seen timestamps,
+  split store hours/service flags, and AI-extracted posts, price rows, page
+  extraction cache, flyer extraction state, and the atomic
+  `apply_flyer_extraction` RPC.
 - `src/tabloid_scraping/` — minimal Scrapy package (spiders, items, settings).
 - `tests/` — pytest coverage for the transform, Supabase row mapping/upserts,
-  and feed-key helpers.
-- `pyproject.toml` / `uv.lock` — uv-managed dependencies (`httpx` for the
-  PostgREST calls since Prefect already depends on it, dev `pytest`).
+  feed-key helpers, flyer candidate deduplication, media/PDF normalization,
+  AI response validation and adapters, cache behavior, and the extraction
+  engine.
+- `pyproject.toml` / `uv.lock` — uv-managed dependencies (`httpx` for
+  PostgREST/model requests, `Pillow` for image normalization, `pypdfium2` for
+  PDF rasterization, dev `pytest`).
 
 ## Local validation
 
@@ -114,7 +138,9 @@ those columns (a no-op on fresh databases),
 tracking columns, and `20261223000003_store_hours_and_drop_flags.sql` adds the
 split opening/closing timestamp columns, backfills parseable existing hours,
 and drops the old hours text columns plus `is_closed`, `has_delivery`, and
-`has_pickup`.
+`has_pickup`. `20261225000000_ai_extraction_posts.sql` adds the posts, prices,
+page cache, flyer extraction state, and the transactional
+`apply_flyer_extraction` function used by the AI flow.
 
 The schema includes:
 
@@ -135,11 +161,28 @@ The schema includes:
   `source_feed_key`). No page URLs are stored.
 - `flyer_stores` — composite-PK join table recording which stores carry which
   flyer.
+- `posts` — one extracted product offer card per shared flyer (`flyer_id`,
+  page and position, title, optional brand, pack size/parsed quantity/unit,
+  offer-specific validity and conditions, and the visible evidence snippet).
+  Posts never reference a store.
+- `post_prices` — every displayed price tier for a post, with the printed
+  label, normalized kind (`regular`, `promotional`, `card`, `app`, `other`, or
+  `unknown`), integer `amount_cents`, currency (`BRL`), price basis (`each`,
+  `kg`, `g`, `l`, `ml`, `un`, or `other`), optional conditions, and the raw
+  price text. A card with three displayed prices produces three rows.
+- `ai_page_extractions` — successful page-extraction cache keyed by
+  `(page_hash, extractor_version)`, storing normalized results, raw model
+  response, usage metadata, provider/model/prompt/schema versions.
+- `flyer_extractions` — the extractor version and ordered content hash of the
+  posts currently applied to each flyer. This lets unchanged flyers skip the
+  model and lets a model change reprocess current flyers once.
+- `apply_flyer_extraction(jsonb)` — replaces a flyer's posts/prices and updates
+  `flyer_extractions` in one transaction. A failure rolls the entire
+  replacement back, preserving the previously applied posts.
 
-RLS is enabled on all six tables with no public policies; writes use a Supabase
+RLS is enabled on all ten tables with no public policies; writes use a Supabase
 secret API key (`sb_secret_...`, or a legacy `service_role` JWT), which bypasses
-RLS. Future AI-derived `posts` will reference `flyers(id)` (one product per
-post); that table is not part of this pipeline yet.
+RLS. The RPC's execute privilege is granted to `service_role` only.
 
 Create a Prefect Secret block named `tabloid-supabase` (override with
 `TABLOID_SUPABASE_BLOCK`) holding the project URL and secret key:
@@ -156,6 +199,37 @@ Set the block value to an object such as
 `apikey` header only (per Supabase's API key docs); legacy JWT keys also get
 `Authorization: Bearer`. Keep the key only in the Prefect block, never in this
 repo.
+
+## One-time setup: AI model and Ollama secret
+
+The extraction model is read at run time from the Prefect Variable
+`tabloid-ai-model` (override the name with `TABLOID_AI_MODEL_VARIABLE`). Create
+or update it once on the Prefect server:
+
+```bash
+uv run prefect variable set tabloid-ai-model 'mimo-v2.6-flash:cloud' --overwrite
+```
+
+Change the Variable to switch models for future runs. A run can also override
+it with `--param model=<model>`. Resolution order is explicit flow parameter,
+then Prefect Variable, then `TABLOID_AI_MODEL`, then the code default
+`mimo-v2.6-flash:cloud`.
+
+Create a Prefect Secret block named `tabloid-ollama-cloud` (override with
+`TABLOID_OLLAMA_SECRET_BLOCK`) holding the Ollama cloud API key:
+
+```json
+{"api_key": "<ollama-api-key>"}
+```
+
+The optional `base_url` field defaults to `https://ollama.com`; the flow calls
+`/api/chat` with the image and JSON Schema. API keys are sent as a Bearer token
+and are never stored in Variables or this repository. Use `base_url` for a
+local Ollama server only if it accepts the same API.
+
+Before enabling a schedule for a new model, run one manual extraction with a
+small feed or set `limit=1`, then inspect the Prefect artifacts and Supabase
+rows. The model must accept images and structured JSON output.
 
 ## Transform and load behavior
 
@@ -188,9 +262,11 @@ repo.
   collapsed key. A city row is only created when both state and city are
   present. Stores without an address still get an empty location row, matching
   the previous overwrite behavior.
-- `pages` is stripped: no page/media column or URL is sent to Supabase. The
-  raw JSONL in S3 keeps `pages`, and `flyers.source_feed_key` points the
-  future AI step at that feed.
+- `pages` is stripped: no page/media column or URL is sent directly to
+  Supabase during load. The raw JSONL in S3 keeps `pages`, and
+  `flyers.source_feed_key` records the latest feed where each flyer was seen.
+  `tabloid-extract` reads the newest feed for the spider (or an explicit
+  `feed_key`) to find those pages.
 - The Tenda spider now captures the flyer `id` (`external_id`), flyer `name`
   (`title`), and branch `code`. Feeds produced before that change lack the id
   and fall back to hash keys, so they will not reconcile with new id-keyed
@@ -206,6 +282,81 @@ prefect deployment run 'tabloid-load' --param spider=tenda
 prefect deployment run 'tabloid-load' --param spider=spani --param feed_key=spani/<crawl-run-id>.jsonl
 ```
 
+## AI extraction behavior
+
+`tabloid-extract` runs independently after the daily crawls. It reads the
+newest non-empty feed for the spider (or an explicit `feed_key`), so a failed
+AI run never fails the crawl or load.
+
+1. **Unique flyer before AI.** Feed items are grouped by the shared flyer key
+   from the loader. The same flyer appearing for 20 branches is one candidate;
+   store location is never sent to the model. If one flyer key carries two
+   different page sets, the flyer is skipped and reported instead of guessing.
+2. **Media normalization.** Each page URL is downloaded with size and page
+   limits. Images are EXIF-transposed, alpha-composited on white, converted to
+   RGB, downscaled to a 2000px longest edge and JPEG-encoded. PDFs are rendered
+   with pypdfium2 at up to 4x / 2000px per page. Every rendered page is hashed
+   from its normalized RGB pixels, not from the URL or compressed file bytes.
+3. **Page cache before AI.** For each unique page hash plus extractor version
+   (`provider:model:prompt-N:schema-N`), `ai_page_extractions` is checked
+   before calling the model. A cache hit is reused across flyers, pages, and
+   later feeds. Successful pages are cached immediately, so a retry after a
+   failed second page only sends the missing page. Exact hashing is deliberate:
+   a recompressed or edited flyer is treated as new rather than risk reusing a
+   different price.
+4. **Current flyer check.** A flyer is skipped without AI when its ordered
+   content hash and extractor version already match `flyer_extractions`.
+   Changing the model Variable changes the extractor version, so current
+   flyers are processed once with the new model and their posts are replaced.
+   Switching back to a model can reuse that model's prior page cache.
+5. **One call per unique page.** Each rendered page is sent as one Ollama
+   `/api/chat` request with the JSON Schema. The prompt requires one offer per
+   product card, every displayed price as a separate entry, exact labels,
+   printed pack/validity/conditions/evidence, and no arithmetic or guessing.
+   Invalid JSON gets bounded parse retries; transport retries only cover
+   timeouts, 429, and 5xx.
+6. **Validate and normalize in code.** Prices are parsed from printed text into
+   integer centavos (for example `16,49` -> `1649`); package quantity/unit is
+   parsed from a clear trailing unit when possible; raw size text is retained.
+   Invalid price strings are reported as warnings and skipped. An offer with no
+   valid price is skipped.
+7. **Atomic replacement.** All pages for a flyer must succeed before
+   `apply_flyer_extraction` replaces that flyer's posts and prices and updates
+   `flyer_extractions` in one database transaction. If any page fails, the
+   previous posts remain active and the partial page results stay cached.
+
+A flyer with zero parsed offers completes with zero posts (for example a
+cover-only flyer), replacing any posts previously applied to that flyer.
+Per-page/prompt/schema changes should bump the version constants in
+`flows/_extraction.py` so caches are not reused across an incompatible recipe.
+
+Manual runs and backfills:
+
+```bash
+# newest feed, current model
+prefect deployment run 'tabloid-extract' --param spider=tenda
+
+# specific feed, override the model for this run
+prefect deployment run 'tabloid-extract' \
+  --param spider=spani \
+  --param feed_key=spani/<crawl-run-id>.jsonl \
+  --param model=mimo-v2.6-flash:cloud
+
+# ignore applied-flyer and page caches and re-extract; include expired flyers
+prefect deployment run 'tabloid-extract' \
+  --param spider=tenda \
+  --param force=true \
+  --param include_expired=true
+
+# process only the first current flyer, useful for a new-model smoke test
+prefect deployment run 'tabloid-extract' --param spider=tenda --param limit=1
+```
+
+Only non-expired flyers are processed by default (using the flyer's date in
+`America/Sao_Paulo`). `force=true` bypasses both the current-flyer check and
+the page cache for the selected extractor version; use it deliberately because
+it sends those pages to the model again.
+
 ## Artifacts
 
 Each crawl run publishes two artifacts, and each load publishes a load
@@ -220,6 +371,12 @@ summary, all keyed by spider name:
 - `<spider>-load-summary` — markdown summary of the feed key, items read and
   skipped, and states/cities/stores/store locations/flyers/links upserted into
   Supabase.
+- `<spider>-ai-extraction-summary` — model/extractor version, unique flyer
+  candidates, flyers selected/applied/already current/failed, unique pages,
+  cache hits, pages sent/failed, posts and prices saved, warnings, skipped
+  flyers, and failures.
+- `<spider>-ai-extraction-preview` — table of up to 20 applied offers with
+  flyer key, page, title, size, and every extracted price/label/basis.
 
 Every item stores its flyer as an ordered `pages` list of
 `{"order", "kind", "url"}` entries, where `kind` is `image` or `pdf`, so a

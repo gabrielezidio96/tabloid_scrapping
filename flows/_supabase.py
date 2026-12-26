@@ -13,7 +13,7 @@ header only; legacy JWT keys (``service_role``, ``eyJ...``) also need
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Self
 
 import httpx
@@ -158,6 +158,71 @@ class SupabaseRestClient:
                 f"{type(payload).__name__}"
             )
         return payload
+
+    def select(
+        self,
+        table: str,
+        *,
+        params: Mapping[str, str],
+    ) -> list[dict[str, Any]]:
+        """Read rows through PostgREST filters."""
+        try:
+            response = self._client.get(
+                f"{self.rest_url}/{table}",
+                params=dict(params),
+                headers=self._headers,
+            )
+        except httpx.HTTPError as exc:
+            raise SupabaseRestError(
+                f"Supabase {table} select request failed: {exc}"
+            ) from exc
+
+        if response.status_code >= 400:
+            detail = response.text[:ERROR_BODY_LIMIT]
+            raise SupabaseRestError(
+                f"Supabase {table} select failed with HTTP "
+                f"{response.status_code}: {detail}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise SupabaseRestError(
+                f"Supabase {table} select returned a non-JSON response."
+            ) from exc
+        if not isinstance(payload, list):
+            raise SupabaseRestError(
+                f"Supabase {table} select returned an unexpected payload: "
+                f"{type(payload).__name__}"
+            )
+        return payload
+
+    def rpc(self, function: str, payload: Mapping[str, Any]) -> Any:
+        """Call a PostgREST RPC function and return its decoded JSON result."""
+        try:
+            response = self._client.post(
+                f"{self.rest_url}/rpc/{function}",
+                headers=self._headers,
+                json=dict(payload),
+            )
+        except httpx.HTTPError as exc:
+            raise SupabaseRestError(
+                f"Supabase RPC {function} request failed: {exc}"
+            ) from exc
+
+        if response.status_code >= 400:
+            detail = response.text[:ERROR_BODY_LIMIT]
+            raise SupabaseRestError(
+                f"Supabase RPC {function} failed with HTTP "
+                f"{response.status_code}: {detail}"
+            )
+        if not response.content:
+            return None
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise SupabaseRestError(
+                f"Supabase RPC {function} returned a non-JSON response."
+            ) from exc
 
 
 def create_supabase_rest_client(block_name: str | None = None) -> SupabaseRestClient:
