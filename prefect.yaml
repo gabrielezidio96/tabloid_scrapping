@@ -3,9 +3,9 @@ prefect-version: ">=3.0.0"
 
 # Flow code is pulled from this (private) GitHub repository at run time with
 # prefect-github. The worker needs the git CLI, uv on PATH, and a
-# GitHubCredentials block; Prefect runs the entrypoint with `uv run` when
-# PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES is enabled, installing dependencies
-# from pyproject.toml and uv.lock.
+# GitHubCredentials block; each deployment sets
+# PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES so Prefect runs the entrypoint with
+# `uv run`, installing dependencies from pyproject.toml and uv.lock.
 pull:
   - prefect.deployments.steps.git_clone:
       id: fetch-source
@@ -20,6 +20,9 @@ deployments:
     entrypoint: flows/crawl.py:crawl
     work_pool:
       name: local-pool
+      job_variables:
+        env:
+          PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES: "true"
     schedules:
       - cron: "0 7 * * *"
         timezone: "America/Sao_Paulo"
@@ -38,6 +41,9 @@ deployments:
     entrypoint: flows/extract.py:extract
     work_pool:
       name: local-pool
+      job_variables:
+        env:
+          PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES: "true"
     schedules:
       - cron: "0 8 * * *"
         timezone: "America/Sao_Paulo"
@@ -57,6 +63,9 @@ deployments:
     entrypoint: flows/load.py:load
     work_pool:
       name: local-pool
+      job_variables:
+        env:
+          PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES: "true"
     tags:
       - tabloid
       - supabase

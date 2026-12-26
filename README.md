@@ -390,10 +390,11 @@ and metadata.
 
 `prefect.yaml` uses `prefect.deployments.steps.git_clone` with the
 `tabloid-github-credentials` block, followed by `set_working_directory`.
-Dependencies are declared in `pyproject.toml` and pinned in `uv.lock`; Prefect's
-process worker launches the entrypoint with `uv run` when
-`PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true` is set in the worker
-environment. The worker must have the `git` CLI and `uv` installed; the old
+Dependencies are declared in `pyproject.toml` and pinned in `uv.lock`; each
+deployment sets `PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true` through its
+`work_pool.job_variables.env`, so Prefect's process worker launches the
+entrypoint with `uv run` and installs the locked dependencies before importing
+the flow. The worker must have `uv` and the `git` CLI on `PATH`; the old
 urllib-based archive pull only existed for the stock image that lacked git.
 
 ## Deployment registration
@@ -420,9 +421,10 @@ The Prefect server and a worker run as processes in this app. The worker needs
 no checkout of this repository and no Compose file: flow code is pulled from
 GitHub when a run starts.
 
-1. Add `PREFECT_API_URL`, `TABLOID_DATA_DIR`, and
-   `PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true` in Dokploy. Bind-mount a host
-   path at `TABLOID_DATA_DIR` if feeds must survive container recreation.
+1. Add `PREFECT_API_URL` and `TABLOID_DATA_DIR` in Dokploy. Bind-mount a host
+   path at `TABLOID_DATA_DIR` if feeds must survive container recreation. The
+   deployments set `PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true` themselves
+   through work-pool job variables.
 2. Install `uv`, the `git` CLI, and `prefect[github]` in the app runtime (for
    example with `uv tool install 'prefect[github]==3.9.8'`); the `git_clone`
    pull step needs `git`, and flow runs need `uv` on `PATH` to install
@@ -436,6 +438,5 @@ GitHub when a run starts.
    ```
 
 The worker can later be moved to a different server without changing the
-project: it only needs Python, `uv`, `prefect[github]`, `git`,
-`PREFECT_API_URL`, `PREFECT_RUNNER_AUTO_INSTALL_DEPENDENCIES=true`, and the
-credentials block on the server.
+project: it only needs Python, `uv`, `prefect[github]`, `git`, and
+`PREFECT_API_URL`, with the credentials blocks on the server.
